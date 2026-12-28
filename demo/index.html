@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Chotu-TTS v0.3 Bilingual — Sub-1MB In-Browser Voice Engine</title>
+    <meta
+      name="description"
+      content="Strictly upstream-compatible 0.992 MB Chinese + English streaming neural TTS running 100% locally in your browser via WebAssembly SIMD."
+    />
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23080b0f'/%3E%3Cpath d='M6 16h3v-6h3v12h3V8h3v16h3v-8h3v4h2' stroke='%232dd4bf' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="page">
+      <header class="topbar">
+        <div class="brand">
+          <h1>Chotu-TTS v0.3 Bilingual</h1>
+          <span class="tag">64 KB Pure-Rust WASM SIMD · 0.91 MB Weights · EN + ZH</span>
+          <span class="sub">Zero ONNX Runtime · 228× smaller engine · v13_s2_clean frozen vocoder</span>
+        </div>
+        <div class="status-pill">
+          <span id="status-dot" class="dot"></span>
+          <span id="status-text">Initializing WASM engine…</span>
+        </div>
+      </header>
+
+      <section class="grid">
+        <!-- Left column: text, presets, controls, waveform, telemetry -->
+        <div class="card">
+          <div class="section-label">
+            <span>Text Input (Chinese / English / Code-Switching)</span>
+            <span>Cmd / Ctrl + Enter</span>
+          </div>
+
+          <div id="presets" class="presets"></div>
+
+          <textarea
+            id="text-input"
+            placeholder="输入中文、英文或中英混杂文本，浏览器本地毫秒级流式合成…"
+          ></textarea>
+
+          <div class="controls-row">
+            <div class="seg" role="group" aria-label="Model precision variant">
+              <button type="button" data-variant="i8" class="active">INT8 · 0.91 MB</button>
+              <button type="button" data-variant="fp32">FP32 · 3.33 MB</button>
+            </div>
+            <div class="actions">
+              <button id="btn-synth" type="button" class="btn btn-primary">▶ Stream Synthesize</button>
+              <button id="btn-stop" type="button" class="btn" disabled>■ Stop</button>
+              <button id="btn-replay" type="button" class="btn" disabled>↻ Replay</button>
+              <button id="btn-download" type="button" class="btn" disabled>↓ WAV</button>
+            </div>
+          </div>
+
+          <div class="metrics">
+            <div class="metric">
+              <div class="k">First Audio (TTFA)</div>
+              <div id="m-ttfa" class="v accent">—</div>
+            </div>
+            <div class="metric">
+              <div class="k">Throughput</div>
+              <div id="m-xrt" class="v">—</div>
+            </div>
+            <div class="metric">
+              <div class="k">Audio Length</div>
+              <div id="m-dur" class="v">—</div>
+            </div>
+            <div class="metric">
+              <div class="k">Engine + Model</div>
+              <div id="m-size" class="v">0.91 MB + 64 KB WASM</div>
+            </div>
+          </div>
+
+          <div class="wave-wrap" title="24 kHz Streaming Waveform">
+            <canvas id="wave"></canvas>
+          </div>
+
+          <div class="section-label">
+            <span>Frontend IPA &amp; Token Inspector (179-token upstream vocab)</span>
+          </div>
+          <div id="ipa-preview" class="ipa-box">Click any preset or Stream Synthesize to inspect live IPA tokens.</div>
+        </div>
+
+        <!-- Right column: 10 voices selector -->
+        <div class="card">
+          <div class="section-label">
+            <span>Voices (10 Speakers · 896 bytes each)</span>
+            <span>24 kHz PCM</span>
+          </div>
+
+          <div class="voice-group-title">中文 + 中英混读 (Mandarin &amp; Code-Switching)</div>
+          <div id="voices-zh" class="voices-grid"></div>
+
+          <div class="voice-group-title">English (8 Upstream Original Voices)</div>
+          <div id="voices-en" class="voices-grid"></div>
+        </div>
+      </section>
+
+      <footer class="footer">
+        <div>
+          Runs 100% locally inside your browser (64 KB custom Rust wasm32+simd128 engine · zero ONNX Runtime · zero server upload).
+        </div>
+        <div>
+          <a href="https://huggingface.co/mlpupil/chotu-v03-bilingual-ckpt" target="_blank" rel="noreferrer">Model Weights</a>
+          &nbsp;·&nbsp;
+          <a href="https://huggingface.co/datasets/mlpupil/chotu-v03-bilingual-lance" target="_blank" rel="noreferrer">Public Dataset</a>
+          &nbsp;·&nbsp;
+          <a href="https://github.com/tyrchen/tensa" target="_blank" rel="noreferrer">Trained with Tensa (Pure Rust)</a>
+          &nbsp;·&nbsp;
+          <a href="https://github.com/KingNish24/chotu-tts" target="_blank" rel="noreferrer">Upstream Chotu-TTS</a>
+        </div>
+      </footer>
+    </main>
+    <script type="module" src="./app.js?v=3"></script>
+  </body>
+</html>

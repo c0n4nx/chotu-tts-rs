@@ -1,0 +1,36 @@
+{
+  "name": "@tyrchen/chotu-tts-web",
+  "version": "0.1.0",
+  "description": "Sub-1MB zero-backend Chinese + English streaming neural TTS for browsers powered by a 64 KB pure-Rust wasm32+simd128 engine",
+  "type": "module",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tyrchen/chotu-tts-rs.git",
+    "directory": "packages/chotu-tts-web"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "wasm"
+  ],
+  "scripts": {
+    "build": "bun build src/index.ts --outdir dist --target browser --format esm --external pinyin-pro --external ../wasm/chotu_tts_core.js && tsc --emitDeclarationOnly",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "pinyin-pro": "^3.26.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.0",
+    "typescript": "^5.8.0"
+  }
+}

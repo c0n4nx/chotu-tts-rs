@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  rust:
+    name: Rust (native + wasm32+simd128)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo clippy --target wasm32-unknown-unknown -p chotu-tts-core --features wasm -- -D warnings
+      - run: |
+          RUSTFLAGS="-C target-feature=+simd128 -C panic=abort -C opt-level=s" \
+            cargo build --release --target wasm32-unknown-unknown -p chotu-tts-core --features wasm
+
+  web:
+    name: Web SDK (TypeScript + Bun)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - working-directory: packages/chotu-tts-web
+        run: |
+          bun install
+          bun run typecheck
+          bun test
+          bun run build

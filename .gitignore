@@ -1,0 +1,17 @@
+/target/
+/node_modules/
+packages/*/node_modules/
+packages/*/dist/
+packages/*/wasm/
+demo/vendor/*.wasm
+demo/vendor/chotu_tts_core*
+demo/models/*.ctts
+demo/models/*.onnx
+*.wav
+*.f32
+*.pt
+*.safetensors
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
