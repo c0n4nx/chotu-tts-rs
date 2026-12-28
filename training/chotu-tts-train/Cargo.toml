@@ -41,28 +41,27 @@ realfft = "3.5.1"
 safetensors = "0.8.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
-tensa-audio-train = { git = "https://github.com/tyrchen/tensa.git", branch = "master" }
-tensa-autograd = { git = "https://github.com/tyrchen/tensa.git", branch = "master" }
-tensa-core = { git = "https://github.com/tyrchen/tensa.git", branch = "master" }
-tensa-nn = { git = "https://github.com/tyrchen/tensa.git", branch = "master" }
-tensa-ops = { git = "https://github.com/tyrchen/tensa.git", branch = "master" }
-tensa-optim = { git = "https://github.com/tyrchen/tensa.git", branch = "master" }
-tensa-tensor = { git = "https://github.com/tyrchen/tensa.git", branch = "master" }
+tensa-audio-train = "0.17.1"
+tensa-autograd = "0.17.1"
+tensa-core = "0.17.1"
+tensa-nn = "0.17.1"
+tensa-ops = "0.17.1"
+tensa-optim = "0.17.1"
+tensa-tensor = "0.17.1"
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "signal", "net", "fs", "io-util", "process"], optional = true }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"], optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-tensa-metal = { git = "https://github.com/tyrchen/tensa.git", branch = "master" }
+tensa-metal = "0.17.1"
 
 [dependencies.tensa-cuda]
-git = "https://github.com/tyrchen/tensa.git"
-branch = "master"
+version = "0.17.1"
 optional = true
 
 [dev-dependencies]
 tempfile = "3"
-tensa-cpu = { git = "https://github.com/tyrchen/tensa.git", branch = "master" }
+tensa-cpu = "0.17.1"
 
 [lints.rust]
 unsafe_code = "forbid"

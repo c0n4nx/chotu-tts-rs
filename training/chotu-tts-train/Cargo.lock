@@ -6082,8 +6082,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-audio-train"
-version = "0.17.0"
-source = "git+https://github.com/tyrchen/tensa.git?branch=master#e4434767f3a55e317723be32a9b0398df2d5ce29"
+version = "0.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64d00fb1b9410a59a4750ef3a9f5663d2eb414c28ca9ef23c5f28910ac4f0d17"
 dependencies = [
  "hound",
  "rand 0.9.5",
@@ -6105,8 +6106,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-autograd"
-version = "0.17.0"
-source = "git+https://github.com/tyrchen/tensa.git?branch=master#e4434767f3a55e317723be32a9b0398df2d5ce29"
+version = "0.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9a61cb95fb1a72343e1b7c3c20c802fd0add548e5fcf6a8fbf8e9b3ac6be886"
 dependencies = [
  "tensa-core",
  "tensa-ops",
@@ -6116,8 +6118,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-core"
-version = "0.17.0"
-source = "git+https://github.com/tyrchen/tensa.git?branch=master#e4434767f3a55e317723be32a9b0398df2d5ce29"
+version = "0.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64fab78a7b0ba3548d36a76034d5a57f273c7ee2eda7e08d480c91474c980712"
 dependencies = [
  "half",
  "safetensors",
@@ -6129,8 +6132,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-cpu"
-version = "0.17.0"
-source = "git+https://github.com/tyrchen/tensa.git?branch=master#e4434767f3a55e317723be32a9b0398df2d5ce29"
+version = "0.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f73360cf1234c56d293dc65b7b16bf0478171ccad0f042127126bdb5f33ee46d"
 dependencies = [
  "faer",
  "half",
@@ -6141,8 +6145,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-cuda"
-version = "0.17.0"
-source = "git+https://github.com/tyrchen/tensa.git?branch=master#e4434767f3a55e317723be32a9b0398df2d5ce29"
+version = "0.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa58d17b4d7ad58cc1f13e4d34c5db4ee73feebf16a694931df63ce1c869b926"
 dependencies = [
  "cudarc",
  "tensa-core",
@@ -6151,8 +6156,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-metal"
-version = "0.17.0"
-source = "git+https://github.com/tyrchen/tensa.git?branch=master#e4434767f3a55e317723be32a9b0398df2d5ce29"
+version = "0.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "42a5bb9337617fa0346c048a603c5dee1a301af4316716571009eae95e54d84f"
 dependencies = [
  "blake3",
  "dispatch2",
@@ -6165,13 +6171,15 @@ dependencies = [
 
 [[package]]
 name = "tensa-metal-build"
-version = "0.17.0"
-source = "git+https://github.com/tyrchen/tensa.git?branch=master#e4434767f3a55e317723be32a9b0398df2d5ce29"
+version = "0.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "375d2f522a4a0ac714382c381f2d0d3e7b5b9345c84c225a5eff13bd3e94411f"
 
 [[package]]
 name = "tensa-nn"
-version = "0.17.0"
-source = "git+https://github.com/tyrchen/tensa.git?branch=master#e4434767f3a55e317723be32a9b0398df2d5ce29"
+version = "0.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4c6909b81a3576ecd44272daa8ed27f6fc9e2312f90c22b4648de4449061b87"
 dependencies = [
  "tensa-autograd",
  "tensa-core",
@@ -6181,8 +6189,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-ops"
-version = "0.17.0"
-source = "git+https://github.com/tyrchen/tensa.git?branch=master#e4434767f3a55e317723be32a9b0398df2d5ce29"
+version = "0.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9bc36c90dafe7888f4f79d871de8c5f8d503be37b5604ce8190c54d413c28419"
 dependencies = [
  "half",
  "rayon",
@@ -6197,8 +6206,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-optim"
-version = "0.17.0"
-source = "git+https://github.com/tyrchen/tensa.git?branch=master#e4434767f3a55e317723be32a9b0398df2d5ce29"
+version = "0.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b485c5402e168eb0f7f7a6cbe4ac2a77c0508839b41a289510f0b5481703415"
 dependencies = [
  "rayon",
  "tensa-autograd",
@@ -6212,8 +6222,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-tensor"
-version = "0.17.0"
-source = "git+https://github.com/tyrchen/tensa.git?branch=master#e4434767f3a55e317723be32a9b0398df2d5ce29"
+version = "0.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28be25780d3c20cdbd11b1b4fff907af8e56dec15ffc9b136ec301b6f6063b93"
 dependencies = [
  "half",
  "rayon",
