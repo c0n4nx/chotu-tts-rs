@@ -7,9 +7,9 @@ version = "0.1.0"
 authors = ["Tyr Chen <tyr.chen@gmail.com>"]
 edition = "2024"
 rust-version = "1.88"
-license = "Apache-2.0"
+license-file = "LICENSE"
 repository = "https://github.com/tyrchen/chotu-tts-rs"
-homepage = "https://huggingface.co/spaces/mlpupil/chotu-tts-bilingual"
+homepage = "https://tyrchen.github.io/chotu-tts-rs/"
 keywords = ["tts", "wasm", "simd", "speech", "bilingual"]
 categories = ["multimedia::audio", "wasm", "science"]
 

@@ -1,6 +1,6 @@
 # chotu-tts-rs
 
-[English](./README.md) · [在线浏览器体验 (HF Space)](https://huggingface.co/spaces/mlpupil/chotu-tts-bilingual) · [模型权重 (HF)](https://huggingface.co/mlpupil/chotu-v03-bilingual-ckpt) · [公开训练集 (HF)](https://huggingface.co/datasets/mlpupil/chotu-v03-bilingual-lance)
+[English](./README.md) · [在线体验 (GitHub Pages)](https://tyrchen.github.io/chotu-tts-rs/) · [在线体验 (HF Space)](https://huggingface.co/spaces/mlpupil/chotu-tts-bilingual) · [模型权重 (HF)](https://huggingface.co/mlpupil/chotu-v03-bilingual-ckpt) · [公开训练集 (HF)](https://huggingface.co/datasets/mlpupil/chotu-v03-bilingual-lance)
 
 **不到 1 MB 的零后端中英双语流式神经 TTS**：由 **`64 KB` 纯 Rust `wasm32 + simd128` 推理引擎**（零 ONNX Runtime、零 `libm`、`#![forbid(unsafe_code)]`）搭配 **`909 KB` 紧凑量化权重**驱动，直接在浏览器本地实现 **10 ms 首包、45× 实时** 的自然语音合成。
 
@@ -74,6 +74,6 @@ GPU 训练（Apple Silicon Metal & NVIDIA CUDA）使用 [`tyrchen/tensa`](https:
 
 ## 致谢与协议
 
-- 模型架构兼容上游 [`KingNish24/chotu-tts`](https://github.com/KingNish24/chotu-tts) v0.3（Apache-2.0）。
+- 模型架构兼容上游 [`KingNish24/chotu-tts`](https://github.com/KingNish24/chotu-tts) v0.3（Apache-2.0），第三方致谢见 [NOTICE](./NOTICE)。
 - 训练框架基于纯 Rust GPU 引擎 [`tyrchen/tensa`](https://github.com/tyrchen/tensa)。
-- 采用 **Apache License 2.0** 开源协议，详见 [LICENSE](./LICENSE)。
+- 采用 **MIT + NO CLAUDE License（`MITNC-1.0`）**，与 `tyrchen/tensa` 一致，详见 [LICENSE](./LICENSE)。

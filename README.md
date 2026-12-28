@@ -1,6 +1,6 @@
 # chotu-tts-rs
 
-[中文说明](./README.zh-CN.md) · [Live Browser Demo (HF Space)](https://huggingface.co/spaces/mlpupil/chotu-tts-bilingual) · [Model Weights (HF)](https://huggingface.co/mlpupil/chotu-v03-bilingual-ckpt) · [Public Dataset (HF)](https://huggingface.co/datasets/mlpupil/chotu-v03-bilingual-lance)
+[中文说明](./README.zh-CN.md) · [Live Demo (GitHub Pages)](https://tyrchen.github.io/chotu-tts-rs/) · [Live Demo (HF Space)](https://huggingface.co/spaces/mlpupil/chotu-tts-bilingual) · [Model Weights (HF)](https://huggingface.co/mlpupil/chotu-v03-bilingual-ckpt) · [Public Dataset (HF)](https://huggingface.co/datasets/mlpupil/chotu-v03-bilingual-lance)
 
 **Sub-1 MB zero-backend Chinese + English streaming neural TTS** powered by a **`64 KB` pure-Rust `wasm32 + simd128` engine** (zero ONNX Runtime, zero `libm`, `#![forbid(unsafe_code)]`) paired with **`909 KB` compact quantized weights**.
 
@@ -98,6 +98,6 @@ GPU training (Apple Silicon Metal & NVIDIA CUDA) is powered by the `tensa-chotu-
 
 ## Credits & License
 
-- Built on the upstream [`KingNish24/chotu-tts`](https://github.com/KingNish24/chotu-tts) v0.3 architecture (Apache-2.0).
+- Built on the upstream [`KingNish24/chotu-tts`](https://github.com/KingNish24/chotu-tts) v0.3 architecture (Apache-2.0); see [NOTICE](./NOTICE).
 - Trained in pure Rust with [`tyrchen/tensa`](https://github.com/tyrchen/tensa).
-- Licensed under the **Apache License 2.0** — see [LICENSE](./LICENSE).
+- Licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`)** — see [LICENSE](./LICENSE).

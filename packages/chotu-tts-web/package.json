@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Sub-1MB zero-backend Chinese + English streaming neural TTS for browsers powered by a 64 KB pure-Rust wasm32+simd128 engine",
   "type": "module",
-  "license": "Apache-2.0",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "https://github.com/tyrchen/chotu-tts-rs.git",

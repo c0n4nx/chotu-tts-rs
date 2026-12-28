@@ -1,0 +1,66 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-bindgen-cli (matching Cargo.lock) and binaryen
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq binaryen
+          WB_VER=$(python3 -c 'import json,subprocess; m=json.loads(subprocess.check_output(["cargo","metadata","--format-version","1"])); print(next(p["version"] for p in m["packages"] if p["name"]=="wasm-bindgen"))')
+          echo "Using wasm-bindgen-cli v${WB_VER}"
+          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WB_VER}/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C /tmp
+          sudo mv "/tmp/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl/wasm-bindgen" /usr/local/bin/wasm-bindgen
+          wasm-bindgen --version
+          wasm-opt --version
+
+      - name: Build 64 KB pure-Rust wasm32+simd128 engine
+        run: make build-wasm
+
+      - name: Fetch compact .ctts model weights from Hugging Face
+        run: make fetch-weights
+
+      - name: Assemble GitHub Pages site
+        run: |
+          rm -rf _site
+          cp -r demo _site
+          rm -f _site/README.md _site/_headers
+          touch _site/.nojekyll
+          ls -lh _site/vendor/ _site/models/
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
