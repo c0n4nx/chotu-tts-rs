@@ -29,11 +29,13 @@ jobs:
       - name: Install wasm-bindgen-cli (matching Cargo.lock) and binaryen
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq binaryen
-          WB_VER=$(python3 -c 'import json,subprocess; m=json.loads(subprocess.check_output(["cargo","metadata","--format-version","1"])); print(next(p["version"] for p in m["packages"] if p["name"]=="wasm-bindgen"))')
+          WB_VER=$(python3 -c 'import json,subprocess; m=json.loads(subprocess.check_output(["cargo","metadata","--format-version","1","--all-features"])); print(next(p["version"] for p in m["packages"] if p["name"]=="wasm-bindgen"))')
           echo "Using wasm-bindgen-cli v${WB_VER}"
-          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WB_VER}/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl.tar.gz" \
-            | tar -xz -C /tmp
-          sudo mv "/tmp/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl/wasm-bindgen" /usr/local/bin/wasm-bindgen
+          if curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WB_VER}/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl.tar.gz" | tar -xz -C /tmp; then
+            sudo mv "/tmp/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl/wasm-bindgen" /usr/local/bin/wasm-bindgen
+          else
+            cargo install --locked wasm-bindgen-cli --version "${WB_VER}"
+          fi
           wasm-bindgen --version
           wasm-opt --version
 
