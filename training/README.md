@@ -19,16 +19,18 @@ All synthetic public training data (6,582 clips, 14.71 hours, 10 speakers: 8 ori
 - Dataset: [`mlpupil/chotu-v03-bilingual-lance`](https://huggingface.co/datasets/mlpupil/chotu-v03-bilingual-lance)
 - Pretrained Checkpoints & Exports: [`mlpupil/chotu-v03-bilingual-ckpt`](https://huggingface.co/mlpupil/chotu-v03-bilingual-ckpt)
 
-## Reproducing `v13_s2_clean` with `tensa-chotu-tts`
+## Reproducing `v13_s2_clean` with `chotu-tts-train`
 
-1. Build the GPU trainer binary from [`tyrchen/tensa`](https://github.com/tyrchen/tensa) (`models/chotu-tts/crates/chotu-tts`):
+The standalone Rust GPU trainer lives in [`training/chotu-tts-train/`](./chotu-tts-train/) (excluded from the zero-dependency root WASM workspace, reusing `tensa-audio-train` for differentiable Multi-Resolution STFT / Log-Mel losses and GPU acceleration):
+
+1. Build the GPU trainer binary directly inside this repository:
 
    ```bash
    # Apple Silicon (Metal)
-   cargo build --release -p tensa-chotu-tts
+   cargo build --release --manifest-path training/chotu-tts-train/Cargo.toml
 
    # NVIDIA GPU (CUDA)
-   cargo build --release -p tensa-chotu-tts --features cuda
+   cargo build --release --manifest-path training/chotu-tts-train/Cargo.toml --features cuda
    ```
 
 2. Download the public Lance dataset and warm-start weights:
@@ -40,9 +42,8 @@ All synthetic public training data (6,582 clips, 14.71 hours, 10 speakers: 8 ori
 3. Run the end-to-end Stage 2 + native `dur_head` calibration + ONNX export orchestration script:
 
    ```bash
-   TENSA_DIR=/path/to/tensa \
    CHOTU_REPO=/path/to/chotu-tts \
-   CHOTU_BIN=/path/to/tensa-chotu-tts \
+   CHOTU_BIN=./training/chotu-tts-train/target/release/chotu-tts-train \
    DATA_DIR=./chotu_v03_bilingual_lance \
    uv run --with torch --with lance --with soundfile --with numpy --with onnx --with onnxruntime \
      python3 training/run_v13_recipe.py

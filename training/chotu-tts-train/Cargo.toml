@@ -1,0 +1,71 @@
+[workspace]
+
+[package]
+name = "chotu-tts-train"
+description = "Pure-Rust GPU Chotu-TTS v0.3 bilingual training and calibration CLI powered by tensa (Metal & CUDA)"
+version = "0.1.2"
+authors = ["Tyr Chen <tyr.chen@gmail.com>"]
+edition = "2024"
+rust-version = "1.88"
+license-file = "../../LICENSE"
+repository = "https://github.com/tyrchen/chotu-tts-rs"
+publish = false
+
+[[bin]]
+name = "chotu-tts-train"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+cli = ["dep:arrow-array", "dep:arrow-schema", "dep:clap", "dep:futures-util", "dep:lance", "dep:tokio", "dep:tracing-subscriber"]
+cuda = [
+    "tensa-ops/cuda",
+    "tensa-tensor/cuda",
+    "tensa-autograd/cuda",
+    "tensa-nn/cuda",
+    "tensa-optim/cuda",
+    "tensa-audio-train/cuda",
+    "dep:tensa-cuda",
+]
+
+[dependencies]
+arrow-array = { version = "59.2.0", optional = true }
+arrow-schema = { version = "59.2.0", optional = true }
+clap = { version = "4.6.10", features = ["derive", "env"], optional = true }
+futures-util = { version = "0.3.32", optional = true }
+hound = "3.5.1"
+lance = { version = "15.0.0", default-features = false, features = ["huggingface"], optional = true }
+rand = "0.9"
+realfft = "3.5.1"
+safetensors = "0.8.0"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+tensa-audio-train = { git = "https://github.com/tyrchen/tensa.git", branch = "master" }
+tensa-autograd = { git = "https://github.com/tyrchen/tensa.git", branch = "master" }
+tensa-core = { git = "https://github.com/tyrchen/tensa.git", branch = "master" }
+tensa-nn = { git = "https://github.com/tyrchen/tensa.git", branch = "master" }
+tensa-ops = { git = "https://github.com/tyrchen/tensa.git", branch = "master" }
+tensa-optim = { git = "https://github.com/tyrchen/tensa.git", branch = "master" }
+tensa-tensor = { git = "https://github.com/tyrchen/tensa.git", branch = "master" }
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "signal", "net", "fs", "io-util", "process"], optional = true }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal = { git = "https://github.com/tyrchen/tensa.git", branch = "master" }
+
+[dependencies.tensa-cuda]
+git = "https://github.com/tyrchen/tensa.git"
+branch = "master"
+optional = true
+
+[dev-dependencies]
+tempfile = "3"
+tensa-cpu = { git = "https://github.com/tyrchen/tensa.git", branch = "master" }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
