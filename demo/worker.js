@@ -54,6 +54,18 @@ async function getVoice(voiceId) {
   return voiceCache[voiceId];
 }
 
+function concatFloat32(chunks) {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const out = new Float32Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.length;
+  }
+  return out;
+}
+
 self.onmessage = async (ev) => {
   const msg = ev.data;
   try {
@@ -83,9 +95,7 @@ self.onmessage = async (ev) => {
       }
       postMessage({ type: "g2p", ipa, tokenCount: ids.length, g2pMs });
 
-      // Clean full reset of all 9 streaming states before each utterance.
       engine.reset();
-
       const chunkSize = 8;
       const lookahead = 8;
       const n = ids.length;
@@ -103,11 +113,8 @@ self.onmessage = async (ev) => {
         const end = Math.min(n, pos + commit + lookahead);
         const win = Uint32Array.from(ids.slice(pos, end));
 
-        // Returns fresh Float32Array copied out of WASM linear memory.
         const pcm = engine.step(win, voiceVec, commit);
-        if (chunkIdx === 0) {
-          ttfaMs = performance.now() - tStart;
-        }
+        if (chunkIdx === 0) ttfaMs = performance.now() - tStart;
         totalSamples += pcm.length;
 
         const progress = Math.min(1, (pos + commit) / n);
@@ -123,8 +130,64 @@ self.onmessage = async (ev) => {
       const audioSec = totalSamples / 24000;
       const xrt = audioSec / Math.max(totalMs / 1000, 1e-4);
       postMessage({ type: "done", ttfaMs, totalMs, audioSec, xrt, totalSamples, variant });
+      return;
+    }
+    if (msg.type === "synthesizeFull") {
+      // Used by Article Reader lookahead prefetch, LLM streaming queue, and micro-alerts.
+      const variant = msg.variant || activeVariant || "i8";
+      await ensureInit(variant);
+      const engine = engines[variant];
+      const voiceVec = await getVoice(msg.voice || "zf_wenjing");
+
+      const tStart = performance.now();
+      const { ipa, ids } = g2p.ids(msg.text || "");
+      if (ids.length <= 2) {
+        postMessage({
+          type: "fullAudio",
+          reqId: msg.reqId,
+          pcm: new Float32Array(0),
+          audioSec: 0,
+          ttfaMs: 0,
+          totalMs: 0,
+          xrt: 0,
+          ipa,
+        });
+        return;
+      }
+
+      engine.reset();
+      const chunks = [];
+      let pos = 0;
+      let ttfaMs = 0;
+      const n = ids.length;
+      while (pos < n) {
+        const commit = Math.min(8, n - pos);
+        const end = Math.min(n, pos + commit + 8);
+        const win = Uint32Array.from(ids.slice(pos, end));
+        const pcm = engine.step(win, voiceVec, commit);
+        if (pos === 0) ttfaMs = performance.now() - tStart;
+        chunks.push(pcm);
+        pos += commit;
+      }
+      const merged = concatFloat32(chunks);
+      const totalMs = performance.now() - tStart;
+      const audioSec = merged.length / 24000;
+      const xrt = audioSec / Math.max(totalMs / 1000, 1e-4);
+      postMessage(
+        {
+          type: "fullAudio",
+          reqId: msg.reqId,
+          pcm: merged,
+          audioSec,
+          ttfaMs,
+          totalMs,
+          xrt,
+          ipa,
+        },
+        [merged.buffer]
+      );
     }
   } catch (err) {
-    postMessage({ type: "error", message: String(err?.message || err) });
+    postMessage({ type: "error", reqId: msg.reqId, message: String(err?.message || err) });
   }
 };

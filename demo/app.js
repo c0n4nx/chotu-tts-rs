@@ -1,6 +1,9 @@
-// Main browser controller: Web Worker streaming ONNX + Web Audio scheduled playback + waveform + WAV export.
+// Main browser controller: shared 64 KB Pure-Rust WASM SIMD Worker powering
+// 1) Studio Playground, 2) Article Commute Reader (prefetch + MediaSession),
+// 3) LLM Token-to-Speech Streaming, and 4) Interactive Use-Case Lab.
+
 const VOICES = [
-  { id: "zf_wenjing", name: "文静 (zf_wenjing)", group: "zh", badge: "ZH+EN 女", desc: "温润清晰 · 散文 / 助手 / 中英混读" },
+  { id: "zf_wenjing", name: "文静 (zf_wenjing)", group: "zh", badge: "ZH+EN 女", desc: "温润清晰 · 散文 / 随车听 / 中英混读" },
   { id: "zm_zheyuan", name: "哲远 (zm_zheyuan)", group: "zh", badge: "ZH+EN 男", desc: "沉稳播音 · 科技播报 / 研发混读" },
   { id: "af_heart", name: "Heart (af_heart)", group: "en", badge: "US F", desc: "Warm natural American English" },
   { id: "am_adam", name: "Adam (am_adam)", group: "en", badge: "US M", desc: "Deep studio American English" },
@@ -13,37 +16,83 @@ const VOICES = [
 ];
 
 const PRESETS = [
+  { label: "女声散文", voice: "zf_wenjing", text: "清晨的阳光透过窗帘洒在书桌上，空气中飘散着淡淡的咖啡香气，新的一天充满了希望。" },
+  { label: "男声播报", voice: "zm_zheyuan", text: "各位听众晚上好，欢迎收听今天的科技早知道。现在为您播报最新行业动态。" },
+  { label: "中英科技混读", voice: "zf_wenjing", text: "我们用 Rust 在苹果 M5 Pro 上实测了第三季度的新模型，延迟只有 2.2 毫秒，实时率超过四百倍。" },
+  { label: "男声研发混读", voice: "zm_zheyuan", text: "请把这份 JSON 配置同步到 GitHub PR 里，顺便把 FP32 权重导出成流式 ONNX 的 INT8 版本。" },
+  { label: "10 词 AI 压测", voice: "zf_wenjing", text: "我们用 Python 和 PyTorch 在 A100 GPU 上训练 LoRA，导出 Safetensors 和 GGUF，部署到 Docker、Kubernetes 和 AWS Lambda。" },
+  { label: "English Studio", voice: "af_heart", text: "The quick brown fox jumps over the lazy dog, and streams speech offline in your browser with ultra-low latency." },
+];
+
+const SAMPLE_ARTICLES = {
+  zh: {
+    title: "把神经语音合成塞进 64 KB WebAssembly：为什么前端 TTS 迎来拐点",
+    meta: "约 1 分钟收听 · 中英双语技术专栏 · 适合通勤 / 驾车免看屏收听",
+    defaultVoice: "zf_wenjing",
+    sentences: [
+      "过去几年，想在网页里给博客或产品加上自然的语音朗读，几乎只有两条路。",
+      "要么调用云端 TTS 接口，每百万字符支付十五到三十美元，还要忍受几百毫秒的网络往返延迟和隐私合规风险。",
+      "要么使用浏览器自带的系统语音，但不同操作系统音色割裂，中英混读经常卡壳甚至变成机械腔。",
+      "现在，情况彻底变了。借助 Chotu-TTS v0.3 的 80 Hz 声码器架构，我们把整套神经推理核用纯 Rust 编译成了仅 64 KB 的 WebAssembly SIMD 二进制文件。",
+      "去掉了 14.5 MB 的通用 ONNX Runtime 后，引擎加上 909 KB 的中英双语量化权重，总体积不到 1 MB。",
+      "在普通笔记本或手机浏览器里，首包延迟只有大约 10 毫秒，生成速度超过实时的 40 倍。",
+      "这意味着你可以把任意技术博客、电子书或每日简报，变成零成本、离线可用的私人播客，开车通勤时按下方向盘就能听完一整篇长文。",
+    ],
+  },
+  en: {
+    title: "Sub-1MB Neural Speech in Every Browser Tab",
+    meta: "1 min listen · English Tech Essay · Zero-Backend Edge Audio",
+    defaultVoice: "af_heart",
+    sentences: [
+      "Most web applications treat text-to-speech as an expensive cloud API call, adding latency and sending private user text to third-party servers.",
+      "With a custom 64 KB pure-Rust WebAssembly SIMD engine and 909 KB quantized weights, neural speech synthesis now fits inside the budget of a single hero image.",
+      "Because synthesis runs locally at over forty times real-time, an article reader can silently prefetch the next sentence while you listen to the current one.",
+      "From hands-free commute listening to instant voice feedback in local AI assistants, browser-native TTS unlocks interfaces that cloud APIs could never justify.",
+    ],
+  },
+};
+
+const LLM_DEMOS = [
   {
-    label: "女声散文",
+    prompt: "为什么浏览器端 64 KB WASM TTS 很有用？",
     voice: "zf_wenjing",
-    text: "清晨的阳光透过窗帘洒在书桌上，空气中飘散着淡淡的咖啡香气，新的一天充满了希望。",
+    answer:
+      "核心价值有三点。第一是极致轻量，64 KB 引擎加上 909 KB 权重，用户打开网页瞬间就能就绪，完全不像动辄几十兆的传统端侧模型。第二是 10 毫秒首包和零边际成本，非常适合博客随车听、流式 AI 对话和实时告警。第三是数据百分百留在本地，隐私文档和个人笔记永远不会离开你的浏览器。",
   },
   {
-    label: "男声播报",
+    prompt: "用 Rust 做前端推理比 ONNX Runtime 强在哪？",
     voice: "zm_zheyuan",
-    text: "各位听众晚上好，欢迎收听今天的科技早知道。现在为您播报最新行业动态。",
+    answer:
+      "通用的 ONNX Runtime WASM 为了兼容几百种算子，光引擎本身就占了 14.5 MB。而我们用纯 Rust 针对 Chotu-TTS v0.3 定向实现 4×4 SIMD 矩阵乘和 512 点 FFT，砍掉 libm 后整个引擎只有 63.6 KB，缩小了 228 倍，而且全程零 unsafe 代码，审计和集成都非常干净。",
   },
   {
-    label: "中英科技混读",
-    voice: "zf_wenjing",
-    text: "我们用 Rust 在苹果 M5 Pro 上实测了第三季度的新模型，延迟只有 2.2 毫秒，实时率超过四百倍。",
-  },
-  {
-    label: "男声研发混读",
-    voice: "zm_zheyuan",
-    text: "请把这份 JSON 配置同步到 GitHub PR 里，顺便把 FP32 权重导出成流式 ONNX 的 INT8 版本。",
-  },
-  {
-    label: "10 词 AI 压测",
-    voice: "zf_wenjing",
-    text: "我们用 Python 和 PyTorch 在 A100 GPU 上训练 LoRA，导出 Safetensors 和 GGUF，部署到 Docker、Kubernetes 和 AWS Lambda。",
-  },
-  {
-    label: "English Studio",
+    prompt: "How does zero-backend voice AI cut cost to zero?",
     voice: "af_heart",
-    text: "The quick brown fox jumps over the lazy dog, and streams speech offline in your browser with ultra-low latency.",
+    answer:
+      "Instead of paying per character to a hosted TTS API, your static CDN delivers a 1 MB bundle once and caches it in the browser. Every subsequent sentence runs on the user's own CPU with WebAssembly SIMD, scaling effortlessly to millions of readers with zero server bills.",
   },
 ];
+
+const FLASHCARDS = [
+  { en: "Latency is the silent killer of voice interfaces.", zh: "延迟是语音交互体验的隐形杀手。", enVoice: "af_heart" },
+  { en: "Zero-copy buffers eliminate memory churn on every streaming chunk.", zh: "零拷贝缓冲区消除了每个流式分片上的内存抖动。", enVoice: "bf_emma" },
+  { en: "Shipping local AI inside the browser turns every static blog into an audio podcast.", zh: "在浏览器里运行本地 AI，能让每一篇静态博客都变成随身播客。", enVoice: "am_michael" },
+];
+
+const ALERTS = [
+  { badge: "🚗 车载导航", voice: "zf_wenjing", text: "前方三百米右转进入辅路，请注意右侧非机动车道来车。" },
+  { badge: "📈 运维告警", voice: "zm_zheyuan", text: "警告，生产环境 API 网关 P99 延迟已突破 200 毫秒，请立即排查。" },
+  { badge: "📦 订单播报", voice: "zf_wenjing", text: "您有新的即时订单，请核对取餐码 8042。" },
+];
+
+const NPC_SCRIPT = [
+  { role: "任务指挥官", voice: "zm_zheyuan", badge: "zm_zheyuan · 896 B", text: "注意，探索号已进入近地轨道，全员准备接收传感器遥测数据。" },
+  { role: "AI 领航员", voice: "zf_wenjing", badge: "zf_wenjing · 896 B", text: "收到，所有推进器温度正常，正在为您规划最佳着陆窗口。" },
+  { role: "Mission Specialist", voice: "bf_emma", badge: "bf_emma · 896 B", text: "Telemetry looks clean across all channels. Ready for final descent." },
+  { role: "Deep Space Pilot", voice: "am_fenrir", badge: "am_fenrir · 896 B", text: "Copy that. Engaging thrusters now, hold tight everyone!" },
+];
+
+// ==================== SHARED ENGINE & AUDIO PLAYER ====================
 
 let selectedVoice = "zf_wenjing";
 let selectedVariant = "i8";
@@ -70,12 +119,94 @@ const mSize = $("m-size");
 const ipaEl = $("ipa-preview");
 const waveCanvas = $("wave");
 
-const worker = new Worker("./worker.js?v=3", { type: "module" });
+const worker = new Worker("./worker.js?v=4", { type: "module" });
+let reqCounter = 0;
+const pendingFull = new Map();
+
+function requestFullPcm(text, voice) {
+  const reqId = ++reqCounter;
+  return new Promise((resolve, reject) => {
+    pendingFull.set(reqId, { resolve, reject });
+    worker.postMessage({ type: "synthesizeFull", reqId, text, voice, variant: selectedVariant });
+  });
+}
 
 function setStatus(stage, text) {
   statusDot.className = "dot " + (stage === "ready" ? "ready" : stage === "error" ? "err" : "busy");
   statusText.textContent = text;
 }
+
+function ensureAudioCtx() {
+  if (!audioCtx) {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    audioCtx = new Ctx({ sampleRate: 24000 });
+    limiterNode = audioCtx.createDynamicsCompressor();
+    limiterNode.threshold.value = -1.5;
+    limiterNode.knee.value = 3.0;
+    limiterNode.ratio.value = 20.0;
+    limiterNode.attack.value = 0.001;
+    limiterNode.release.value = 0.04;
+    limiterNode.connect(audioCtx.destination);
+  }
+  if (audioCtx.state === "suspended") audioCtx.resume();
+  return audioCtx;
+}
+
+function stopAudio() {
+  for (const s of activeSources) {
+    try { s.onended = null; s.stop(); } catch (_) {}
+  }
+  activeSources = [];
+  nextPlayTime = 0;
+}
+
+function stopAllModes() {
+  worker.postMessage({ type: "cancel" });
+  stopAudio();
+  isGenerating = false;
+  synthBtn.disabled = false;
+  articleStop(false);
+  llmStop();
+  npcRunId += 1;
+}
+
+function scheduleChunk(pcm, sampleRate = 24000) {
+  const ctx = ensureAudioCtx();
+  const buf = ctx.createBuffer(1, pcm.length, sampleRate);
+  buf.getChannelData(0).set(pcm);
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  src.connect(limiterNode || ctx.destination);
+  const now = ctx.currentTime;
+  if (nextPlayTime === 0 || nextPlayTime < now + 0.01) nextPlayTime = now + 0.03;
+  src.start(nextPlayTime);
+  nextPlayTime += buf.duration;
+  activeSources.push(src);
+  src.onended = () => {
+    activeSources = activeSources.filter((x) => x !== src);
+  };
+}
+
+function playBufferAsync(pcm, playbackRate = 1.0) {
+  return new Promise((resolve) => {
+    if (!pcm || pcm.length === 0) { resolve(); return; }
+    const ctx = ensureAudioCtx();
+    const buf = ctx.createBuffer(1, pcm.length, 24000);
+    buf.getChannelData(0).set(pcm);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.playbackRate.value = playbackRate;
+    src.connect(limiterNode || ctx.destination);
+    activeSources.push(src);
+    src.onended = () => {
+      activeSources = activeSources.filter((x) => x !== src);
+      resolve();
+    };
+    src.start(ctx.currentTime + 0.02);
+  });
+}
+
+// ==================== TAB 1: STUDIO PLAYGROUND ====================
 
 function renderVoices() {
   const zhGrid = $("voices-zh");
@@ -87,16 +218,10 @@ function renderVoices() {
     btn.type = "button";
     btn.className = "voice-card" + (v.id === selectedVoice ? " active" : "");
     btn.innerHTML = `
-      <div class="v-top">
-        <span class="v-name">${v.name}</span>
-        <span class="v-badge">${v.badge}</span>
-      </div>
+      <div class="v-top"><span class="v-name">${v.name}</span><span class="v-badge">${v.badge}</span></div>
       <div class="v-desc">${v.desc}</div>
     `;
-    btn.onclick = () => {
-      selectedVoice = v.id;
-      renderVoices();
-    };
+    btn.onclick = () => { selectedVoice = v.id; renderVoices(); };
     (v.group === "zh" ? zhGrid : enGrid).appendChild(btn);
   }
 }
@@ -119,51 +244,10 @@ function renderPresets() {
   }
 }
 
-function stopAudio() {
-  for (const s of activeSources) {
-    try { s.stop(); } catch (_) {}
-  }
-  activeSources = [];
-  nextPlayTime = 0;
-}
-
-function ensureAudioCtx() {
-  if (!audioCtx) {
-    const Ctx = window.AudioContext || window.webkitAudioContext;
-    audioCtx = new Ctx({ sampleRate: 24000 });
-    // Safety brickwall limiter so live streaming peaks (>0.98) never hard-clip the DAC.
-    limiterNode = audioCtx.createDynamicsCompressor();
-    limiterNode.threshold.value = -1.5;
-    limiterNode.knee.value = 3.0;
-    limiterNode.ratio.value = 20.0;
-    limiterNode.attack.value = 0.001;
-    limiterNode.release.value = 0.04;
-    limiterNode.connect(audioCtx.destination);
-  }
-  if (audioCtx.state === "suspended") audioCtx.resume();
-  return audioCtx;
-}
-
-function scheduleChunk(pcm, sampleRate = 24000) {
-  const ctx = ensureAudioCtx();
-  const buf = ctx.createBuffer(1, pcm.length, sampleRate);
-  buf.getChannelData(0).set(pcm);
-  const src = ctx.createBufferSource();
-  src.buffer = buf;
-  src.connect(limiterNode || ctx.destination);
-  const now = ctx.currentTime;
-  if (nextPlayTime === 0 || nextPlayTime < now + 0.01) nextPlayTime = now + 0.03;
-  src.start(nextPlayTime);
-  nextPlayTime += buf.duration;
-  activeSources.push(src);
-  src.onended = () => {
-    activeSources = activeSources.filter((x) => x !== src);
-  };
-}
-
 function drawWaveform(pcm) {
   const dpr = window.devicePixelRatio || 1;
   const rect = waveCanvas.getBoundingClientRect();
+  if (rect.width === 0) return;
   const w = Math.max(1, Math.floor(rect.width * dpr));
   const h = Math.max(1, Math.floor(rect.height * dpr));
   if (waveCanvas.width !== w || waveCanvas.height !== h) {
@@ -172,15 +256,12 @@ function drawWaveform(pcm) {
   }
   const ctx = waveCanvas.getContext("2d");
   ctx.clearRect(0, 0, w, h);
-
-  // Center baseline
   ctx.strokeStyle = "rgba(255,255,255,0.08)";
   ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.moveTo(0, h / 2);
   ctx.lineTo(w, h / 2);
   ctx.stroke();
-
   if (!pcm || pcm.length === 0) return;
 
   const bars = Math.min(260, Math.max(60, Math.floor(rect.width / 3)));
@@ -190,7 +271,6 @@ function drawWaveform(pcm) {
   grad.addColorStop(0, "#2dd4bf");
   grad.addColorStop(1, "#f59e0b");
   ctx.fillStyle = grad;
-
   for (let i = 0; i < bars; i++) {
     let peak = 0;
     const start = i * step;
@@ -200,9 +280,7 @@ function drawWaveform(pcm) {
       if (a > peak) peak = a;
     }
     const bh = Math.max(2 * dpr, peak * (h * 0.86));
-    const x = i * barW;
-    const y = (h - bh) / 2;
-    ctx.fillRect(x + 0.5 * dpr, y, Math.max(1.5 * dpr, barW - 1.2 * dpr), bh);
+    ctx.fillRect(i * barW + 0.5 * dpr, (h - bh) / 2, Math.max(1.5 * dpr, barW - 1.2 * dpr), bh);
   }
 }
 
@@ -210,10 +288,7 @@ function concatPcm(chunks) {
   const total = chunks.reduce((acc, c) => acc + c.length, 0);
   const out = new Float32Array(total);
   let off = 0;
-  for (const c of chunks) {
-    out.set(c, off);
-    off += c.length;
-  }
+  for (const c of chunks) { out.set(c, off); off += c.length; }
   return out;
 }
 
@@ -221,9 +296,7 @@ function encodeWav(pcm, sampleRate = 24000) {
   const numBytes = pcm.length * 2;
   const buf = new ArrayBuffer(44 + numBytes);
   const view = new DataView(buf);
-  const writeStr = (off, s) => {
-    for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
-  };
+  const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
   writeStr(0, "RIFF");
   view.setUint32(4, 36 + numBytes, true);
   writeStr(8, "WAVE");
@@ -238,10 +311,7 @@ function encodeWav(pcm, sampleRate = 24000) {
   writeStr(36, "data");
   view.setUint32(40, numBytes, true);
   let peak = 0;
-  for (let i = 0; i < pcm.length; i++) {
-    const a = Math.abs(pcm[i]);
-    if (a > peak) peak = a;
-  }
+  for (let i = 0; i < pcm.length; i++) { const a = Math.abs(pcm[i]); if (a > peak) peak = a; }
   const scale = peak > 0.98 ? 0.98 / peak : 1.0;
   let off = 44;
   for (let i = 0; i < pcm.length; i++) {
@@ -255,8 +325,8 @@ function encodeWav(pcm, sampleRate = 24000) {
 function startSynthesize() {
   const text = textEl.value.trim();
   if (!text) return;
+  stopAllModes();
   ensureAudioCtx();
-  stopAudio();
   allChunks = [];
   fullPcm = null;
   isGenerating = true;
@@ -269,13 +339,436 @@ function startSynthesize() {
   mDur.textContent = "…";
   drawWaveform(null);
   setStatus("busy", `Streaming with ${selectedVoice}...`);
-  worker.postMessage({
-    type: "synthesize",
-    text,
-    voice: selectedVoice,
-    variant: selectedVariant,
-  });
+  worker.postMessage({ type: "synthesize", text, voice: selectedVoice, variant: selectedVariant });
 }
+
+// ==================== TAB 2: ARTICLE COMMUTE READER ====================
+
+let articleData = SAMPLE_ARTICLES.zh;
+let carVoice = "zf_wenjing";
+let carRate = 1.0;
+let carIndex = 0;
+let carPlaying = false;
+let carSession = 0;
+const carCache = new Map(); // `${voice}|${variant}|${idx}` -> Float32Array
+
+function splitSentences(raw) {
+  const clean = raw.replace(/\r\n/g, "\n").trim();
+  const blocks = clean.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+  const out = [];
+  for (const b of blocks) {
+    const parts = b.match(/[^。！？.!?]+[。！？.!?]?/g) || [b];
+    for (const p of parts) {
+      const t = p.trim();
+      if (t.length > 0) out.push(t);
+    }
+  }
+  return out;
+}
+
+function renderArticle() {
+  const body = $("article-body");
+  body.innerHTML = "";
+  const h = document.createElement("h2");
+  h.className = "article-title";
+  h.textContent = articleData.title;
+  const meta = document.createElement("div");
+  meta.className = "article-meta";
+  meta.textContent = articleData.meta;
+  body.appendChild(h);
+  body.appendChild(meta);
+
+  articleData.sentences.forEach((s, idx) => {
+    const row = document.createElement("div");
+    row.className = "sent-row";
+    row.dataset.idx = String(idx);
+    row.textContent = s;
+    row.onclick = () => articlePlayFrom(idx);
+    body.appendChild(row);
+  });
+  updateArticleUI();
+}
+
+function updateArticleUI() {
+  const total = articleData.sentences.length;
+  $("car-counter").textContent = `${Math.min(carIndex + 1, total)} / ${total}`;
+  $("car-progress-fill").style.width = total > 0 ? `${((carIndex + 1) / total) * 100}%` : "0%";
+  $("btn-car-play").textContent = carPlaying ? "⏸ 暂停朗读" : "▶ 开始随车听";
+  const rows = document.querySelectorAll("#article-body .sent-row");
+  rows.forEach((el, idx) => {
+    el.classList.toggle("active", idx === carIndex);
+    const key = `${carVoice}|${selectedVariant}|${idx}`;
+    el.classList.toggle("prefetched", carCache.has(key));
+  });
+  const activeEl = document.querySelector("#article-body .sent-row.active");
+  if (activeEl && carPlaying) {
+    activeEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+  if (articleData.sentences[carIndex]) {
+    $("car-now").textContent = articleData.sentences[carIndex];
+  }
+}
+
+function updateMediaSession() {
+  if (!("mediaSession" in navigator)) return;
+  try {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: articleData.title,
+      artist: `Chotu-TTS v0.3 (${carVoice})`,
+      album: `Sentence ${carIndex + 1} / ${articleData.sentences.length}`,
+    });
+    navigator.mediaSession.playbackState = carPlaying ? "playing" : "paused";
+    navigator.mediaSession.setActionHandler("play", () => { if (!carPlaying) articlePlayFrom(carIndex); });
+    navigator.mediaSession.setActionHandler("pause", () => articleStop(true));
+    navigator.mediaSession.setActionHandler("previoustrack", () => articlePlayFrom(Math.max(0, carIndex - 1)));
+    navigator.mediaSession.setActionHandler("nexttrack", () => articlePlayFrom(Math.min(articleData.sentences.length - 1, carIndex + 1)));
+  } catch (_) {}
+}
+
+async function getSentencePcm(idx) {
+  const key = `${carVoice}|${selectedVariant}|${idx}`;
+  if (carCache.has(key)) return { pcm: carCache.get(key), cached: true };
+  const res = await requestFullPcm(articleData.sentences[idx], carVoice);
+  carCache.set(key, res.pcm);
+  updateArticleUI();
+  return { pcm: res.pcm, cached: false, totalMs: res.totalMs, xrt: res.xrt };
+}
+
+function articleStop(keepIndex = true) {
+  carSession += 1;
+  carPlaying = false;
+  stopAudio();
+  if (!keepIndex) carIndex = 0;
+  updateArticleUI();
+  updateMediaSession();
+}
+
+async function articlePlayFrom(startIdx) {
+  stopAllModes();
+  ensureAudioCtx();
+  carIndex = Math.max(0, Math.min(startIdx, articleData.sentences.length - 1));
+  carPlaying = true;
+  const mySession = ++carSession;
+  updateArticleUI();
+  updateMediaSession();
+
+  while (carPlaying && mySession === carSession && carIndex < articleData.sentences.length) {
+    updateArticleUI();
+    updateMediaSession();
+    setStatus("busy", `Article Reader: sentence ${carIndex + 1}/${articleData.sentences.length}...`);
+
+    const cur = await getSentencePcm(carIndex);
+    if (!carPlaying || mySession !== carSession) break;
+
+    if (!cur.cached && cur.totalMs != null) {
+      $("car-telemetry").innerHTML =
+        `⚡ 第 ${carIndex + 1} 句合成仅耗时 <strong>${cur.totalMs.toFixed(0)} ms</strong>（${cur.xrt.toFixed(1)}× RT），下一句正在后台静默预合成…`;
+    } else {
+      $("car-telemetry").innerHTML =
+        `🚀 第 ${carIndex + 1} 句命中<strong>预合成缓存（0 ms 切换延迟）</strong>，MediaSession 硬件切句就绪。`;
+    }
+
+    // Kick off silent background prefetch for sentence N+1 while sentence N plays!
+    if (carIndex + 1 < articleData.sentences.length) {
+      void getSentencePcm(carIndex + 1);
+    }
+
+    setStatus("ready", `Playing article (${carIndex + 1}/${articleData.sentences.length}, ${carRate}×)`);
+    await playBufferAsync(cur.pcm, carRate);
+    if (!carPlaying || mySession !== carSession) break;
+    carIndex += 1;
+  }
+
+  if (mySession === carSession) {
+    carPlaying = false;
+    if (carIndex >= articleData.sentences.length) carIndex = 0;
+    updateArticleUI();
+    updateMediaSession();
+    setStatus("ready", "Article finished — ready");
+  }
+}
+
+$("btn-car-play").onclick = () => {
+  if (carPlaying) articleStop(true);
+  else articlePlayFrom(carIndex);
+};
+$("btn-car-prev").onclick = () => articlePlayFrom(Math.max(0, carIndex - 1));
+$("btn-car-next").onclick = () => articlePlayFrom(Math.min(articleData.sentences.length - 1, carIndex + 1));
+
+$("btn-article-sample-zh").onclick = () => {
+  articleStop(false);
+  articleData = SAMPLE_ARTICLES.zh;
+  carVoice = articleData.defaultVoice;
+  syncCarSegs();
+  $("btn-article-sample-zh").classList.add("active");
+  $("btn-article-sample-en").classList.remove("active");
+  renderArticle();
+};
+$("btn-article-sample-en").onclick = () => {
+  articleStop(false);
+  articleData = SAMPLE_ARTICLES.en;
+  carVoice = articleData.defaultVoice;
+  syncCarSegs();
+  $("btn-article-sample-en").classList.add("active");
+  $("btn-article-sample-zh").classList.remove("active");
+  renderArticle();
+};
+$("btn-article-custom-toggle").onclick = () => {
+  const wrap = $("article-custom-wrap");
+  wrap.style.display = wrap.style.display === "none" ? "flex" : "none";
+};
+$("btn-article-cancel-custom").onclick = () => { $("article-custom-wrap").style.display = "none"; };
+$("btn-article-load-custom").onclick = () => {
+  const txt = $("article-custom-input").value.trim();
+  if (!txt) return;
+  const sents = splitSentences(txt);
+  if (!sents.length) return;
+  articleStop(false);
+  carCache.clear();
+  articleData = { title: "自定义文章随车听", meta: `${sents.length} 句 · 100% 本地解析`, defaultVoice: carVoice, sentences: sents };
+  $("article-custom-wrap").style.display = "none";
+  renderArticle();
+  articlePlayFrom(0);
+};
+
+function syncCarSegs() {
+  for (const b of document.querySelectorAll("[data-car-voice]")) {
+    b.classList.toggle("active", b.dataset.carVoice === carVoice);
+  }
+  for (const b of document.querySelectorAll("[data-car-rate]")) {
+    b.classList.toggle("active", Number(b.dataset.carRate) === carRate);
+  }
+}
+for (const b of document.querySelectorAll("[data-car-voice]")) {
+  b.onclick = () => { carVoice = b.dataset.carVoice; syncCarSegs(); updateArticleUI(); };
+}
+for (const b of document.querySelectorAll("[data-car-rate]")) {
+  b.onclick = () => { carRate = Number(b.dataset.carRate); syncCarSegs(); };
+}
+
+// ==================== TAB 3: LLM STREAMING TTS ====================
+
+let llmIdx = 0;
+let llmTimer = null;
+let llmRunId = 0;
+
+function llmStop() {
+  llmRunId += 1;
+  if (llmTimer) { clearInterval(llmTimer); llmTimer = null; }
+  $("btn-llm-stop").disabled = true;
+  $("btn-llm-start").disabled = false;
+}
+
+function renderLlmQueue(items) {
+  const el = $("llm-queue");
+  el.innerHTML = "";
+  for (const it of items) {
+    const row = document.createElement("div");
+    row.className = "queue-item";
+    const cls = it.state === "playing" ? "q-playing" : it.state === "ready" ? "q-ready" : "q-done";
+    const label = it.state === "playing" ? "🔊 播报中" : it.state === "ready" ? `⚡ 就绪 ${it.ms.toFixed(0)}ms` : it.state === "synth" ? "⏳ 合成中" : "✓ 已播完";
+    row.innerHTML = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${it.text}</span><span class="q-state ${cls}">${label}</span>`;
+    el.appendChild(row);
+  }
+}
+
+async function startLlmDemo(demoIdx = llmIdx) {
+  stopAllModes();
+  ensureAudioCtx();
+  llmIdx = demoIdx;
+  const demo = LLM_DEMOS[demoIdx];
+  const myRun = ++llmRunId;
+  $("btn-llm-start").disabled = true;
+  $("btn-llm-stop").disabled = false;
+  $("llm-user-msg").textContent = demo.prompt;
+  const aiEl = $("llm-ai-msg");
+  aiEl.style.color = "var(--text)";
+  aiEl.innerHTML = '<span class="llm-cursor"></span>';
+  $("llm-latency-badge").textContent = "";
+
+  const chars = [...demo.answer];
+  let cursor = 0;
+  let sentenceBuf = "";
+  const queueItems = [];
+  const audioQueue = [];
+  let playbackActive = false;
+  let firstSpeechAt = null;
+  const tDemoStart = performance.now();
+
+  async function drainAudio() {
+    if (playbackActive) return;
+    playbackActive = true;
+    while (audioQueue.length > 0 && myRun === llmRunId) {
+      const item = audioQueue.shift();
+      item.state = "playing";
+      renderLlmQueue(queueItems);
+      if (firstSpeechAt === null) {
+        firstSpeechAt = performance.now() - tDemoStart;
+        $("llm-latency-badge").textContent = `首句发声：${firstSpeechAt.toFixed(0)} ms（文本仍在生成中）`;
+      }
+      await playBufferAsync(item.pcm, 1.0);
+      item.state = "done";
+      renderLlmQueue(queueItems);
+    }
+    playbackActive = false;
+    if (cursor >= chars.length && audioQueue.length === 0 && myRun === llmRunId) {
+      $("btn-llm-start").disabled = false;
+      $("btn-llm-stop").disabled = true;
+      setStatus("ready", "LLM Streaming Demo finished");
+    }
+  }
+
+  function flushSentence(text) {
+    const clean = text.trim();
+    if (!clean) return;
+    const item = { text: clean, state: "synth", ms: 0, pcm: null };
+    queueItems.push(item);
+    renderLlmQueue(queueItems);
+    requestFullPcm(clean, demo.voice).then((res) => {
+      if (myRun !== llmRunId) return;
+      item.pcm = res.pcm;
+      item.ms = res.totalMs;
+      item.state = "ready";
+      renderLlmQueue(queueItems);
+      audioQueue.push(item);
+      void drainAudio();
+    });
+  }
+
+  llmTimer = setInterval(() => {
+    if (myRun !== llmRunId) { clearInterval(llmTimer); llmTimer = null; return; }
+    // Emit 2 tokens every 32 ms (~60 tok/s realistic LLM stream)
+    const step = chars.slice(cursor, cursor + 2).join("");
+    cursor += 2;
+    sentenceBuf += step;
+    aiEl.innerHTML =
+      chars.slice(0, cursor).join("") +
+      (cursor < chars.length ? '<span class="llm-cursor"></span>' : "");
+    if (/[，。？！,.?!]/.test(step) && sentenceBuf.length >= 10) {
+      flushSentence(sentenceBuf);
+      sentenceBuf = "";
+    }
+    if (cursor >= chars.length) {
+      clearInterval(llmTimer);
+      llmTimer = null;
+      if (sentenceBuf.trim()) flushSentence(sentenceBuf);
+    }
+  }, 32);
+}
+
+for (const btn of document.querySelectorAll("[data-llm-prompt]")) {
+  btn.onclick = () => startLlmDemo(Number(btn.dataset.llmPrompt));
+}
+$("btn-llm-start").onclick = () => startLlmDemo(llmIdx);
+$("btn-llm-stop").onclick = () => { stopAllModes(); setStatus("ready", "Stopped"); };
+
+// ==================== TAB 4: USE-CASE LAB ====================
+
+let npcRunId = 0;
+
+async function playQuickUtterance(text, voice, label) {
+  stopAllModes();
+  ensureAudioCtx();
+  setStatus("busy", `Synthesizing ${label || voice}...`);
+  const res = await requestFullPcm(text, voice);
+  setStatus("ready", `${label || voice}: ${res.ttfaMs.toFixed(1)} ms TTFA · ${res.xrt.toFixed(1)}× RT`);
+  await playBufferAsync(res.pcm, 1.0);
+}
+
+function renderLab() {
+  const fcWrap = $("lab-flashcards");
+  fcWrap.innerHTML = "";
+  for (const fc of FLASHCARDS) {
+    const div = document.createElement("div");
+    div.className = "lab-item";
+    div.innerHTML = `
+      <div class="lab-text" style="color:#fff;font-weight:600">${fc.en}</div>
+      <div class="lab-text">${fc.zh}</div>
+      <div class="actions" style="gap:6px">
+        <button type="button" class="btn btn-sm" data-fc-en>🇺🇸 英文原音 (${fc.enVoice})</button>
+        <button type="button" class="btn btn-sm" data-fc-zh>🇨🇳 中文释义</button>
+        <button type="button" class="btn btn-primary btn-sm" data-fc-both>▶ 双语跟读</button>
+      </div>
+    `;
+    div.querySelector("[data-fc-en]").onclick = () => playQuickUtterance(fc.en, fc.enVoice, fc.enVoice);
+    div.querySelector("[data-fc-zh]").onclick = () => playQuickUtterance(fc.zh, "zf_wenjing", "zf_wenjing");
+    div.querySelector("[data-fc-both]").onclick = async () => {
+      stopAllModes();
+      ensureAudioCtx();
+      const myRun = ++npcRunId;
+      const r1 = await requestFullPcm(fc.en, fc.enVoice);
+      if (myRun !== npcRunId) return;
+      const p2 = requestFullPcm(fc.zh, "zf_wenjing");
+      await playBufferAsync(r1.pcm, 1.0);
+      if (myRun !== npcRunId) return;
+      const r2 = await p2;
+      if (myRun !== npcRunId) return;
+      await playBufferAsync(r2.pcm, 1.0);
+    };
+    fcWrap.appendChild(div);
+  }
+
+  const alWrap = $("lab-alerts");
+  alWrap.innerHTML = "";
+  for (const al of ALERTS) {
+    const div = document.createElement("div");
+    div.className = "lab-item";
+    div.innerHTML = `
+      <div class="lab-head">
+        <span class="lab-title">${al.badge}</span>
+        <button type="button" class="btn btn-sm">▶ 10 ms 播报</button>
+      </div>
+      <div class="lab-text">${al.text}</div>
+    `;
+    div.querySelector("button").onclick = () => playQuickUtterance(al.text, al.voice, al.badge);
+    alWrap.appendChild(div);
+  }
+
+  const npcWrap = $("lab-npc");
+  npcWrap.innerHTML = "";
+  for (const line of NPC_SCRIPT) {
+    const div = document.createElement("div");
+    div.className = "lab-item";
+    div.innerHTML = `
+      <div class="lab-head">
+        <span class="lab-title">${line.role} <span class="tab-badge">${line.badge}</span></span>
+        <button type="button" class="btn btn-sm">▶</button>
+      </div>
+      <div class="lab-text">${line.text}</div>
+    `;
+    div.querySelector("button").onclick = () => playQuickUtterance(line.text, line.voice, line.role);
+    npcWrap.appendChild(div);
+  }
+
+  for (const b of document.querySelectorAll("[data-quick-text]")) {
+    b.onclick = () => playQuickUtterance(b.dataset.quickText, b.dataset.quickVoice || "zf_wenjing", "Local Privacy");
+  }
+}
+
+$("btn-npc-play-all").onclick = async () => {
+  stopAllModes();
+  ensureAudioCtx();
+  const myRun = ++npcRunId;
+  for (const line of NPC_SCRIPT) {
+    if (myRun !== npcRunId) break;
+    setStatus("busy", `NPC: ${line.role} (${line.voice})...`);
+    const res = await requestFullPcm(line.text, line.voice);
+    if (myRun !== npcRunId) break;
+    setStatus("ready", `Playing ${line.role} (${res.xrt.toFixed(1)}× RT)`);
+    await playBufferAsync(res.pcm, 1.0);
+  }
+  if (myRun === npcRunId) setStatus("ready", "NPC dialogue finished");
+};
+
+$("btn-copy-sdk").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($("sdk-code").textContent);
+    $("btn-copy-sdk").textContent = "✓ 已复制";
+    setTimeout(() => { $("btn-copy-sdk").textContent = "复制代码"; }, 1600);
+  } catch (_) {}
+};
+
+// ==================== WORKER DISPATCH & WIRING ====================
 
 worker.onmessage = (ev) => {
   const msg = ev.data;
@@ -290,9 +783,7 @@ worker.onmessage = (ev) => {
   } else if (msg.type === "chunk") {
     allChunks.push(msg.pcm);
     scheduleChunk(msg.pcm, msg.sampleRate);
-    if (msg.chunkIdx === 0) {
-      mTtfa.textContent = `${msg.ttfaMs.toFixed(1)} ms`;
-    }
+    if (msg.chunkIdx === 0) mTtfa.textContent = `${msg.ttfaMs.toFixed(1)} ms`;
     const merged = concatPcm(allChunks);
     mDur.textContent = `${(merged.length / 24000).toFixed(2)} s`;
     drawWaveform(merged);
@@ -307,28 +798,47 @@ worker.onmessage = (ev) => {
     replayBtn.disabled = false;
     dlBtn.disabled = false;
     setStatus("ready", `Done in ${msg.totalMs.toFixed(0)} ms (${msg.xrt.toFixed(1)}× RT, 64 KB Pure-Rust WASM SIMD)`);
+  } else if (msg.type === "fullAudio") {
+    const p = pendingFull.get(msg.reqId);
+    if (p) {
+      pendingFull.delete(msg.reqId);
+      p.resolve(msg);
+    }
   } else if (msg.type === "cancelled") {
     isGenerating = false;
     synthBtn.disabled = false;
     setStatus("ready", "Stopped");
   } else if (msg.type === "error") {
+    if (msg.reqId && pendingFull.has(msg.reqId)) {
+      const p = pendingFull.get(msg.reqId);
+      pendingFull.delete(msg.reqId);
+      p.reject(new Error(msg.message));
+    }
     isGenerating = false;
     synthBtn.disabled = false;
     setStatus("error", msg.message);
   }
 };
 
+// Tabs switching
+for (const btn of document.querySelectorAll("[data-tab]")) {
+  btn.onclick = () => {
+    const target = btn.dataset.tab;
+    for (const b of document.querySelectorAll("[data-tab]")) {
+      b.classList.toggle("active", b.dataset.tab === target);
+    }
+    for (const p of document.querySelectorAll(".tab-panel")) {
+      p.classList.toggle("active", p.id === `tab-${target}`);
+    }
+    if (target === "playground") drawWaveform(fullPcm);
+  };
+}
+
 synthBtn.onclick = startSynthesize;
-stopBtn.onclick = () => {
-  worker.postMessage({ type: "cancel" });
-  stopAudio();
-  isGenerating = false;
-  synthBtn.disabled = false;
-  setStatus("ready", "Stopped");
-};
+stopBtn.onclick = () => { stopAllModes(); setStatus("ready", "Stopped"); };
 replayBtn.onclick = () => {
   if (!fullPcm) return;
-  stopAudio();
+  stopAllModes();
   scheduleChunk(fullPcm, 24000);
 };
 dlBtn.onclick = () => {
@@ -342,30 +852,28 @@ dlBtn.onclick = () => {
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 };
 
-// Model variant segmented toggle
 for (const btn of document.querySelectorAll("[data-variant]")) {
   btn.onclick = () => {
     selectedVariant = btn.dataset.variant;
     for (const b of document.querySelectorAll("[data-variant]")) {
       b.classList.toggle("active", b.dataset.variant === selectedVariant);
     }
-    mSize.textContent = selectedVariant === "fp32" ? "3.33 MB + 64 KB WASM" : "0.91 MB + 64 KB WASM";
+    mSize.textContent = selectedVariant === "fp32" ? "3.33 MB + 64 KB" : "0.91 MB + 64 KB";
     worker.postMessage({ type: "init", variant: selectedVariant });
   };
 }
 
-// Cmd/Ctrl+Enter shortcut
 textEl.addEventListener("keydown", (e) => {
-  if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !isGenerating) {
-    startSynthesize();
-  }
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && !isGenerating) startSynthesize();
 });
 
 window.addEventListener("resize", () => drawWaveform(fullPcm));
 
-// Initial render + warm load default 0.992 MB model
+// Initial render + warm load default 0.91 MB INT8 model + 64 KB Rust WASM
 renderVoices();
 renderPresets();
+renderArticle();
+renderLab();
 textEl.value = PRESETS[2].text;
 selectedVoice = PRESETS[2].voice;
 renderVoices();

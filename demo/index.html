@@ -3,13 +3,13 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Chotu-TTS v0.3 Bilingual — Sub-1MB In-Browser Voice Engine</title>
+    <title>Chotu-TTS v0.3 Bilingual — 64 KB Pure-Rust WASM SIMD Voice Engine</title>
     <meta
       name="description"
-      content="Strictly upstream-compatible 0.992 MB Chinese + English streaming neural TTS running 100% locally in your browser via WebAssembly SIMD."
+      content="Sub-1MB zero-backend Chinese + English streaming neural TTS running 100% locally in your browser: Playground, Article Commute Reader, LLM Token-to-Speech, and Real-Time Alerts."
     />
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23080b0f'/%3E%3Cpath d='M6 16h3v-6h3v12h3V8h3v16h3v-8h3v4h2' stroke='%232dd4bf' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
-    <link rel="stylesheet" href="./styles.css" />
+    <link rel="stylesheet" href="./styles.css?v=4" />
   </head>
   <body>
     <main class="page">
@@ -17,83 +17,296 @@
         <div class="brand">
           <h1>Chotu-TTS v0.3 Bilingual</h1>
           <span class="tag">64 KB Pure-Rust WASM SIMD · 0.91 MB Weights · EN + ZH</span>
-          <span class="sub">Zero ONNX Runtime · 228× smaller engine · v13_s2_clean frozen vocoder</span>
+          <span class="sub">Zero ONNX Runtime · Zero Backend · USD 0 API Cost · 100% Local Privacy</span>
         </div>
         <div class="status-pill">
           <span id="status-dot" class="dot"></span>
-          <span id="status-text">Initializing WASM engine…</span>
+          <span id="status-text">Initializing 64 KB WASM engine…</span>
         </div>
       </header>
 
-      <section class="grid">
-        <!-- Left column: text, presets, controls, waveform, telemetry -->
-        <div class="card">
-          <div class="section-label">
-            <span>Text Input (Chinese / English / Code-Switching)</span>
-            <span>Cmd / Ctrl + Enter</span>
+      <!-- Scenario Tabs -->
+      <nav class="nav-tabs" aria-label="Interactive showcase scenarios">
+        <div class="tab-group" role="tablist">
+          <button type="button" class="tab-btn active" data-tab="playground" role="tab">
+            🎙️ Studio Playground <span class="tab-badge">10 Voices</span>
+          </button>
+          <button type="button" class="tab-btn" data-tab="article" role="tab">
+            🚗 博客 / 长文随车听 <span class="tab-badge">Prefetch + MediaSession</span>
+          </button>
+          <button type="button" class="tab-btn" data-tab="llm" role="tab">
+            💬 AI 流式边写边读 <span class="tab-badge">10 ms TTFA</span>
+          </button>
+          <button type="button" class="tab-btn" data-tab="lab" role="tab">
+            🎭 更多前端场景实验室 <span class="tab-badge">SDK · NPC · Alerts</span>
+          </button>
+        </div>
+        <div class="seg" role="group" aria-label="Model precision variant">
+          <button type="button" data-variant="i8" class="active">INT8 · 0.91 MB</button>
+          <button type="button" data-variant="fp32">FP32 · 3.33 MB</button>
+        </div>
+      </nav>
+
+      <!-- ==================== TAB 1: STUDIO PLAYGROUND ==================== -->
+      <section id="tab-playground" class="tab-panel active">
+        <div class="grid">
+          <div class="card">
+            <div class="section-label">
+              <span>Text Input (Chinese / English / Code-Switching)</span>
+              <span>Cmd / Ctrl + Enter</span>
+            </div>
+
+            <div id="presets" class="presets"></div>
+
+            <textarea
+              id="text-input"
+              placeholder="输入中文、英文或中英混杂文本，浏览器本地毫秒级流式合成…"
+            ></textarea>
+
+            <div class="controls-row">
+              <div class="actions">
+                <button id="btn-synth" type="button" class="btn btn-primary">▶ Stream Synthesize</button>
+                <button id="btn-stop" type="button" class="btn" disabled>■ Stop</button>
+                <button id="btn-replay" type="button" class="btn" disabled>↻ Replay</button>
+                <button id="btn-download" type="button" class="btn" disabled>↓ WAV</button>
+              </div>
+              <span class="sub" style="font-size:12px;color:var(--muted)">100% 离线本地推理 · 文本永不上传服务器</span>
+            </div>
+
+            <div class="metrics">
+              <div class="metric">
+                <div class="k">First Audio (TTFA)</div>
+                <div id="m-ttfa" class="v accent">—</div>
+              </div>
+              <div class="metric">
+                <div class="k">Throughput</div>
+                <div id="m-xrt" class="v">—</div>
+              </div>
+              <div class="metric">
+                <div class="k">Audio Length</div>
+                <div id="m-dur" class="v">—</div>
+              </div>
+              <div class="metric">
+                <div class="k">Engine + Model</div>
+                <div id="m-size" class="v">0.91 MB + 64 KB</div>
+              </div>
+            </div>
+
+            <div class="wave-wrap" title="24 kHz Streaming Waveform">
+              <canvas id="wave"></canvas>
+            </div>
+
+            <div class="section-label">
+              <span>Frontend IPA &amp; Token Inspector (179-token upstream vocab)</span>
+            </div>
+            <div id="ipa-preview" class="ipa-box">Click any preset or Stream Synthesize to inspect live IPA tokens.</div>
           </div>
 
-          <div id="presets" class="presets"></div>
-
-          <textarea
-            id="text-input"
-            placeholder="输入中文、英文或中英混杂文本，浏览器本地毫秒级流式合成…"
-          ></textarea>
-
-          <div class="controls-row">
-            <div class="seg" role="group" aria-label="Model precision variant">
-              <button type="button" data-variant="i8" class="active">INT8 · 0.91 MB</button>
-              <button type="button" data-variant="fp32">FP32 · 3.33 MB</button>
+          <div class="card">
+            <div class="section-label">
+              <span>Voices (10 Speakers · 896 bytes each)</span>
+              <span>24 kHz PCM</span>
             </div>
-            <div class="actions">
-              <button id="btn-synth" type="button" class="btn btn-primary">▶ Stream Synthesize</button>
-              <button id="btn-stop" type="button" class="btn" disabled>■ Stop</button>
-              <button id="btn-replay" type="button" class="btn" disabled>↻ Replay</button>
-              <button id="btn-download" type="button" class="btn" disabled>↓ WAV</button>
+
+            <div class="voice-group-title">中文 + 中英混读 (Mandarin &amp; Code-Switching)</div>
+            <div id="voices-zh" class="voices-grid"></div>
+
+            <div class="voice-group-title">English (8 Upstream Original Voices)</div>
+            <div id="voices-en" class="voices-grid"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 2: ARTICLE / COMMUTE READER ==================== -->
+      <section id="tab-article" class="tab-panel">
+        <div class="grid-article">
+          <div class="card">
+            <div class="section-label">
+              <span>博客 / 长文直读 · 点击任意句子跳转</span>
+              <div class="actions" style="gap:6px">
+                <button id="btn-article-sample-zh" type="button" class="chip active">技术博客（中英混读）</button>
+                <button id="btn-article-sample-en" type="button" class="chip">Tech Essay (EN)</button>
+                <button id="btn-article-custom-toggle" type="button" class="chip">✎ 粘贴自己的文章</button>
+              </div>
+            </div>
+
+            <div id="article-custom-wrap" style="display:none;flex-direction:column;gap:8px;">
+              <textarea
+                id="article-custom-input"
+                placeholder="在这里粘贴任意博客、新闻、公众号或英文技术文章，点击下方按钮立即自动分句并开启随车听…"
+                style="min-height:120px"
+              ></textarea>
+              <div class="actions">
+                <button id="btn-article-load-custom" type="button" class="btn btn-primary btn-sm">载入文章并开始朗读</button>
+                <button id="btn-article-cancel-custom" type="button" class="btn btn-sm">取消</button>
+              </div>
+            </div>
+
+            <div id="article-body" class="article-body"></div>
+          </div>
+
+          <div class="card">
+            <div class="section-label">
+              <span>🚗 车载 / 随行播放台 (Commute Deck)</span>
+              <span id="car-counter" style="color:var(--accent)">0 / 0</span>
+            </div>
+
+            <div class="car-deck">
+              <div id="car-now" class="car-now">点击「开始朗读」，或点击左侧任意段落即可逐句无缝连播。</div>
+              <div class="car-progress"><div id="car-progress-fill" class="car-progress-fill"></div></div>
+
+              <div class="car-controls">
+                <button id="btn-car-prev" type="button" class="btn btn-lg">⏮ 上一句</button>
+                <button id="btn-car-play" type="button" class="btn btn-primary btn-lg">▶ 开始随车听</button>
+                <button id="btn-car-next" type="button" class="btn btn-lg">下一句 ⏭</button>
+              </div>
+
+              <div class="controls-row">
+                <div>
+                  <div class="voice-group-title" style="margin-bottom:6px">播报音色</div>
+                  <div class="seg" id="car-voice-seg">
+                    <button type="button" data-car-voice="zf_wenjing" class="active">文静 (女)</button>
+                    <button type="button" data-car-voice="zm_zheyuan">哲远 (男)</button>
+                    <button type="button" data-car-voice="af_heart">Heart (EN)</button>
+                  </div>
+                </div>
+                <div>
+                  <div class="voice-group-title" style="margin-bottom:6px">播放倍速</div>
+                  <div class="seg" id="car-rate-seg">
+                    <button type="button" data-car-rate="0.9">0.9×</button>
+                    <button type="button" data-car-rate="1.0" class="active">1.0×</button>
+                    <button type="button" data-car-rate="1.15">1.15×</button>
+                    <button type="button" data-car-rate="1.3">1.3×</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="pill-note" id="car-telemetry">
+                ✨ <strong>后台预合成零卡顿</strong>：播放第 N 句时，Web Worker 会在后台提前合成第 N+1 句（~120 ms 完成），句间切换零等待。<br/>
+                🎧 <strong>车载 / 耳机硬件控制</strong>：已注册 <code>MediaSession API</code>，支持锁屏、AirPods 与车载方向盘切句/暂停。
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 3: LLM STREAMING TTS ==================== -->
+      <section id="tab-llm" class="tab-panel">
+        <div class="grid">
+          <div class="card">
+            <div class="section-label">
+              <span>💬 AI 流式边写边读 (LLM Token-to-Speech)</span>
+              <span>零服务端中转 · 标点即刻发声</span>
+            </div>
+
+            <div class="presets">
+              <button type="button" class="chip" data-llm-prompt="0">问：为什么浏览器端 64 KB WASM TTS 很有用？</button>
+              <button type="button" class="chip" data-llm-prompt="1">问：用 Rust 做前端推理比 ONNX Runtime 强在哪？</button>
+              <button type="button" class="chip" data-llm-prompt="2">Ask: How does zero-backend voice AI cut cost to zero?</button>
+            </div>
+
+            <div class="chat-box" id="llm-chat-box">
+              <div class="chat-bubble chat-user" id="llm-user-msg">点击上方任意问题，实时观看 LLM 逐字吐出 Token 同时 10 ms 内无缝发声。</div>
+              <div class="chat-bubble chat-ai" id="llm-ai-msg" style="color:var(--muted)">等待开始演示…</div>
+            </div>
+
+            <div class="controls-row">
+              <div class="actions">
+                <button id="btn-llm-start" type="button" class="btn btn-primary">▶ 开始流式对话演示</button>
+                <button id="btn-llm-stop" type="button" class="btn" disabled>■ 停止</button>
+              </div>
+              <span id="llm-latency-badge" class="tag" style="font-family:var(--mono);font-size:12px;color:var(--accent)"></span>
             </div>
           </div>
 
-          <div class="metrics">
-            <div class="metric">
-              <div class="k">First Audio (TTFA)</div>
-              <div id="m-ttfa" class="v accent">—</div>
+          <div class="card">
+            <div class="section-label">
+              <span>实时断句音频流水线 (Sentence Pipeline)</span>
+              <span>Streaming Queue</span>
             </div>
-            <div class="metric">
-              <div class="k">Throughput</div>
-              <div id="m-xrt" class="v">—</div>
+            <div id="llm-queue" class="queue-list">
+              <div class="pill-note">
+                工作流：LLM 流式输出每个字符 → 遇到 <code>，。？！.?!</code> 立即切句送入 64 KB Rust WASM → 首句 <strong>~10 ms</strong> 启动播放，同时后台并行继续生成后续 Token 与音频。<br/><br/>
+                适用于：本地 WebLLM / Ollama 语音助手、实时客服对话、代码审查语音播报、面试陪练。
+              </div>
             </div>
-            <div class="metric">
-              <div class="k">Audio Length</div>
-              <div id="m-dur" class="v">—</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TAB 4: USE-CASE LAB & SDK ==================== -->
+      <section id="tab-lab" class="tab-panel">
+        <div class="grid-3">
+          <!-- Card A: Bilingual Language Learning -->
+          <div class="card">
+            <div class="section-label">
+              <span>📖 双语学习 / 跟读闪卡</span>
+              <span>多音色无缝切换</span>
             </div>
-            <div class="metric">
-              <div class="k">Engine + Model</div>
-              <div id="m-size" class="v">0.91 MB + 64 KB WASM</div>
-            </div>
+            <div id="lab-flashcards" style="display:flex;flex-direction:column;gap:10px"></div>
           </div>
 
-          <div class="wave-wrap" title="24 kHz Streaming Waveform">
-            <canvas id="wave"></canvas>
+          <!-- Card B: 10 ms Real-time Alerts & Navigation -->
+          <div class="card">
+            <div class="section-label">
+              <span>🔔 10 ms 实时告警 / 导航 / 看板</span>
+              <span>零网络往返</span>
+            </div>
+            <div id="lab-alerts" style="display:flex;flex-direction:column;gap:10px"></div>
           </div>
 
-          <div class="section-label">
-            <span>Frontend IPA &amp; Token Inspector (179-token upstream vocab)</span>
+          <!-- Card C: Multi-character NPC Dialogue (896 B/voice!) -->
+          <div class="card">
+            <div class="section-label">
+              <span>🎮 896 字节多角色 NPC 对话</span>
+              <span>网页游戏 / 互动小说</span>
+            </div>
+            <div id="lab-npc" style="display:flex;flex-direction:column;gap:10px"></div>
+            <button id="btn-npc-play-all" type="button" class="btn btn-primary btn-sm">▶ 连播整段多人剧情</button>
           </div>
-          <div id="ipa-preview" class="ipa-box">Click any preset or Stream Synthesize to inspect live IPA tokens.</div>
         </div>
 
-        <!-- Right column: 10 voices selector -->
-        <div class="card">
-          <div class="section-label">
-            <span>Voices (10 Speakers · 896 bytes each)</span>
-            <span>24 kHz PCM</span>
+        <div class="grid-2" style="margin-top:16px">
+          <!-- Privacy & Cost Comparison -->
+          <div class="card">
+            <div class="section-label">
+              <span>🛡️ 隐私无障碍 &amp; 成本优势</span>
+              <span>Browser-Native Edge AI</span>
+            </div>
+            <div class="lab-item">
+              <div class="lab-head">
+                <span class="lab-title">医疗 / 金融 / 个人笔记无障碍朗读</span>
+                <button type="button" class="btn btn-sm" data-quick-voice="zf_wenjing" data-quick-text="您的体检报告和银行账单完全在本地浏览器朗读，零字节离开当前设备。">▶ 试听</button>
+              </div>
+              <div class="lab-text">传统云端 TTS 必须把页面明文上传第三方服务器；纯前端 WASM 让敏感文档、邮件、离线电子书 100% 留在本地内存。</div>
+            </div>
+            <div class="lab-item">
+              <div class="lab-head">
+                <span class="lab-title">百万字零边际成本（USD 0 vs 云端 USD 15–30）</span>
+                <span class="tab-badge" style="color:var(--accent)">0 API Key</span>
+              </div>
+              <div class="lab-text">只需一次静态加载 <code>64 KB WASM + 909 KB 权重</code>，博客、文档站、教育产品即可给百万读者免费开启「听文章」按钮，无并发限流、无账单焦虑。</div>
+            </div>
           </div>
 
-          <div class="voice-group-title">中文 + 中英混读 (Mandarin &amp; Code-Switching)</div>
-          <div id="voices-zh" class="voices-grid"></div>
+          <!-- 3-Line SDK Embed -->
+          <div class="card">
+            <div class="section-label">
+              <span>🧩 3 行代码接入你的博客 / 应用</span>
+              <button id="btn-copy-sdk" type="button" class="chip">复制代码</button>
+            </div>
+            <pre id="sdk-code" class="code-box">npm install chotu-tts-web
 
-          <div class="voice-group-title">English (8 Upstream Original Voices)</div>
-          <div id="voices-en" class="voices-grid"></div>
+import { ChotuTTS } from "chotu-tts-web";
+
+// 1. 一次加载（包内自带 64 KB WASM + 909 KB 权重）
+const tts = await ChotuTTS.create({ precision: "i8" });
+
+// 2. 给任意博客文章加上「随车听 / 朗读本页」按钮
+await tts.speak(document.querySelector("article").innerText, {
+  voice: "zf_wenjing",
+});</pre>
+          </div>
         </div>
       </section>
 
@@ -104,16 +317,16 @@
         <div>
           <a href="https://github.com/tyrchen/chotu-tts-rs" target="_blank" rel="noreferrer">GitHub (chotu-tts-rs)</a>
           &nbsp;·&nbsp;
+          <a href="https://www.npmjs.com/package/chotu-tts-web" target="_blank" rel="noreferrer">npm (chotu-tts-web)</a>
+          &nbsp;·&nbsp;
+          <a href="https://huggingface.co/spaces/mlpupil/chotu-tts-bilingual" target="_blank" rel="noreferrer">HF Space</a>
+          &nbsp;·&nbsp;
           <a href="https://huggingface.co/mlpupil/chotu-v03-bilingual-ckpt" target="_blank" rel="noreferrer">Model Weights</a>
           &nbsp;·&nbsp;
-          <a href="https://huggingface.co/datasets/mlpupil/chotu-v03-bilingual-lance" target="_blank" rel="noreferrer">Public Dataset</a>
-          &nbsp;·&nbsp;
-          <a href="https://github.com/tyrchen/tensa" target="_blank" rel="noreferrer">Trained with Tensa (Pure Rust)</a>
-          &nbsp;·&nbsp;
-          <a href="https://github.com/KingNish24/chotu-tts" target="_blank" rel="noreferrer">Upstream Chotu-TTS</a>
+          <a href="https://github.com/tyrchen/tensa" target="_blank" rel="noreferrer">Trained with Tensa</a>
         </div>
       </footer>
     </main>
-    <script type="module" src="./app.js?v=3"></script>
+    <script type="module" src="./app.js?v=4"></script>
   </body>
 </html>
