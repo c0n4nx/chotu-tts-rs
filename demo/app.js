@@ -122,7 +122,7 @@ const mSize = $("m-size");
 const ipaEl = $("ipa-preview");
 const waveCanvas = $("wave");
 
-const worker = new Worker("./worker.js?v=6", { type: "module" });
+const worker = new Worker("./worker.js?v=7", { type: "module" });
 let reqCounter = 0;
 const pendingFull = new Map();
 

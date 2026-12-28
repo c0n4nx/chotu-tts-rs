@@ -1,6 +1,71 @@
 // Exact browser port of Chotu-TTS v0.3 bilingual_frontend.py (0-byte vocab.json diff).
 import { pinyin } from "./vendor/pinyin-pro.mjs";
 
+/** Decodes lossless CLEX v1 columnar binary lexicon into a word -> IPA dictionary. */
+export function decodeLexicon(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (
+    bytes.byteLength < 12 ||
+    bytes[0] !== 0x43 ||
+    bytes[1] !== 0x4c ||
+    bytes[2] !== 0x45 ||
+    bytes[3] !== 0x58
+  ) {
+    throw new Error("Invalid CLEX lexicon: missing CLEX magic header");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const version = view.getUint16(4, true);
+  if (version !== 1) throw new Error(`Unsupported CLEX lexicon version: ${version}`);
+  const count = view.getUint32(6, true);
+  const symByteLen = view.getUint16(10, true);
+
+  let off = 12;
+  const td = new TextDecoder("utf-8");
+  const syms = [...td.decode(bytes.subarray(off, off + symByteLen))];
+  off += symByteLen;
+
+  const pfxLens = bytes.subarray(off, off + count);
+  off += count;
+  const sufLens = bytes.subarray(off, off + count);
+  off += count;
+
+  let totalSuf = 0;
+  for (let i = 0; i < count; i++) totalSuf += sufLens[i];
+  const sufBytes = bytes.subarray(off, off + totalSuf);
+  off += totalSuf;
+
+  const ipaLens = bytes.subarray(off, off + count);
+  off += count;
+
+  let totalIpa = 0;
+  for (let i = 0; i < count; i++) totalIpa += ipaLens[i];
+  if (off + totalIpa !== bytes.byteLength) {
+    throw new Error("Corrupt CLEX lexicon: payload length mismatch");
+  }
+  const ipaIds = bytes.subarray(off, off + totalIpa);
+
+  const out = Object.create(null);
+  const wordBuf = new Uint8Array(256);
+  let prevLen = 0;
+  let sOff = 0;
+  let iOff = 0;
+
+  for (let idx = 0; idx < count; idx++) {
+    const p = pfxLens[idx];
+    const sl = sufLens[idx];
+    const il = ipaLens[idx];
+    wordBuf.set(sufBytes.subarray(sOff, sOff + sl), p);
+    sOff += sl;
+    prevLen = p + sl;
+    const word = td.decode(wordBuf.subarray(0, prevLen));
+    let ipa = "";
+    for (let k = 0; k < il; k++) ipa += syms[ipaIds[iOff + k]];
+    iOff += il;
+    out[word] = ipa;
+  }
+  return out;
+}
+
 const CJK_RE = /[\u4e00-\u9fff]/;
 const LATIN_RE = /[A-Za-z][A-Za-z0-9'’\-\.]*(?:\s+[A-Za-z][A-Za-z0-9'’\-\.]*)*/g;
 const ACRONYM_RE = /^[A-Z]{2,5}$/;

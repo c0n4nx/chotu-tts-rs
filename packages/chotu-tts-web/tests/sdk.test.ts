@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { BilingualG2P, VOICES, concatPcm, encodeWav } from "../src/index.js";
+import { BilingualG2P, VOICES, concatPcm, decodeLexicon, encodeWav, isClexBuffer } from "../src/index.js";
 
 const demoDir = join(import.meta.dir, "../../../demo");
 const vocab = JSON.parse(readFileSync(join(demoDir, "models/vocab.json"), "utf8"));
@@ -64,5 +64,25 @@ describe("WAV & Voices", () => {
     const bytes = new Uint8Array(await wav.arrayBuffer());
     expect(String.fromCharCode(...bytes.slice(0, 4))).toBe("RIFF");
     expect(String.fromCharCode(...bytes.slice(8, 12))).toBe("WAVE");
+  });
+});
+
+describe("CLEX lossless binary lexicon", () => {
+  test("decodes en_lexicon.clex bit-identically to all 25,055 JSON entries", () => {
+    const clexBytes = readFileSync(join(demoDir, "data/en_lexicon.clex"));
+    expect(isClexBuffer(clexBytes)).toBe(true);
+    const decoded = decodeLexicon(clexBytes);
+    const jsonKeys = Object.keys(enLex);
+    expect(Object.keys(decoded).length).toBe(jsonKeys.length);
+    for (const k of jsonKeys) {
+      expect(decoded[k]).toBe(enLex[k]);
+    }
+  });
+
+  test("rejects invalid magic and truncated CLEX buffers", () => {
+    expect(isClexBuffer(new Uint8Array([0x7b, 0x7d]))).toBe(false);
+    expect(() => decodeLexicon(new Uint8Array([0x7b, 0x7d]))).toThrow(/magic/i);
+    const clexBytes = readFileSync(join(demoDir, "data/en_lexicon.clex"));
+    expect(() => decodeLexicon(clexBytes.subarray(0, 100))).toThrow(/Truncated|Corrupt/i);
   });
 });

@@ -1,4 +1,4 @@
-.PHONY: check test clippy fmt build-wasm build-web fetch-weights demo
+.PHONY: check test clippy fmt build-wasm build-web pack-lexicon fetch-weights demo
 
 WASM_BINDGEN ?= wasm-bindgen
 WASM_OUT_DIR := packages/chotu-tts-web/wasm
@@ -33,6 +33,9 @@ build-wasm:
 build-web:
 	cd packages/chotu-tts-web && bun install --frozen-lockfile || bun install
 	cd packages/chotu-tts-web && bun run typecheck && bun run build
+
+pack-lexicon:
+	python3 scripts/pack_lexicon.py
 
 fetch-weights:
 	mkdir -p demo/models

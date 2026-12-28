@@ -1,7 +1,7 @@
 // Dedicated Web Worker for zero-backend streaming Chotu-TTS v0.3 Bilingual
 // powered by our custom 64 KB pure-Rust wasm32+simd128 engine (zero ONNX Runtime!).
 import initWasm, { WasmChotuEngine } from "./vendor/chotu_tts_core.js";
-import { BilingualG2P } from "./g2p.js";
+import { BilingualG2P, decodeLexicon } from "./g2p.js";
 
 let wasmReady = false;
 let g2p = null;
@@ -18,12 +18,15 @@ async function ensureInit(variant) {
   }
   if (!g2p) {
     postMessage({ type: "status", stage: "loading", text: "Loading bilingual G2P lexicons..." });
-    const [vocab, zhTable, enLex] = await Promise.all([
+    const [vocab, zhTable, enLexBuf] = await Promise.all([
       fetch("./models/vocab.json").then((r) => r.json()),
       fetch("./data/zh_pinyin_ipa.json").then((r) => r.json()),
-      fetch("./data/en_lexicon.json").then((r) => r.json()),
+      fetch("./data/en_lexicon.clex").then((r) => {
+        if (!r.ok) throw new Error(`Failed to fetch en_lexicon.clex: ${r.status}`);
+        return r.arrayBuffer();
+      }),
     ]);
-    g2p = new BilingualG2P(vocab, zhTable, enLex);
+    g2p = new BilingualG2P(vocab, zhTable, decodeLexicon(enLexBuf));
   }
   if (!engines[variant]) {
     const isFp32 = variant === "fp32";

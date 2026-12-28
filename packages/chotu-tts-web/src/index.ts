@@ -1,9 +1,10 @@
 import { BilingualG2P, type ZhPinyinTable } from "./g2p.js";
+import { decodeLexicon, isClexBuffer } from "./lexicon.js";
 import { StreamingAudioPlayer } from "./player.js";
 import { VOICES, type VoiceId, type VoiceInfo } from "./voices.js";
 import { SAMPLE_RATE, concatPcm, encodeWav } from "./wav.js";
 
-export { BilingualG2P, StreamingAudioPlayer, VOICES, SAMPLE_RATE, concatPcm, encodeWav };
+export { BilingualG2P, StreamingAudioPlayer, VOICES, SAMPLE_RATE, concatPcm, decodeLexicon, encodeWav, isClexBuffer };
 export type { G2PResult, ZhPinyinTable } from "./g2p.js";
 export type { VoiceId, VoiceInfo } from "./voices.js";
 
@@ -26,7 +27,7 @@ export interface ChotuTTSOptions {
   vocabUrl?: string;
   /** URL to `zh_pinyin_ipa.json`. */
   zhTableUrl?: string;
-  /** URL to `en_lexicon.json`. */
+  /** URL to `en_lexicon.clex` (lossless binary) or legacy `en_lexicon.json`. */
   enLexiconUrl?: string;
   /** Streaming chunk commit size in phonemes (default: `8`). */
   chunkSize?: number;
@@ -112,13 +113,13 @@ export class ChotuTTS {
     const voicesBaseUrl = opts.voicesBaseUrl ?? `${base}/models/voices`;
     const vocabUrl = opts.vocabUrl ?? `${base}/models/vocab.json`;
     const zhTableUrl = opts.zhTableUrl ?? `${base}/data/zh_pinyin_ipa.json`;
-    const enLexiconUrl = opts.enLexiconUrl ?? `${base}/data/en_lexicon.json`;
+    const enLexiconUrl = opts.enLexiconUrl ?? `${base}/data/en_lexicon.clex`;
 
     const wasmJsTarget = opts.wasmJsUrl ?? "../wasm/chotu_tts_core.js";
     const wasmBinTarget =
       opts.wasmUrl ?? new URL("../wasm/chotu_tts_core_bg.wasm", import.meta.url);
 
-    const [wasmMod, modelBuf, vocab, zhTable, enLex] = await Promise.all([
+    const [wasmMod, modelBuf, vocab, zhTable, enLexBuf] = await Promise.all([
       import(/* @vite-ignore */ wasmJsTarget) as Promise<WasmModuleExports>,
       fetch(modelUrl).then((r) => {
         if (!r.ok) throw new Error(`Failed to fetch model ${modelUrl}: ${r.status}`);
@@ -126,8 +127,15 @@ export class ChotuTTS {
       }),
       fetch(vocabUrl).then((r) => r.json() as Promise<Record<string, number>>),
       fetch(zhTableUrl).then((r) => r.json() as Promise<ZhPinyinTable>),
-      fetch(enLexiconUrl).then((r) => r.json() as Promise<Record<string, string>>),
+      fetch(enLexiconUrl).then((r) => {
+        if (!r.ok) throw new Error(`Failed to fetch lexicon ${enLexiconUrl}: ${r.status}`);
+        return r.arrayBuffer();
+      }),
     ]);
+
+    const enLex = isClexBuffer(enLexBuf)
+      ? decodeLexicon(enLexBuf)
+      : (JSON.parse(new TextDecoder("utf-8").decode(enLexBuf)) as Record<string, string>);
 
     await wasmMod.default({ module_or_path: wasmBinTarget });
     const engine = new wasmMod.WasmChotuEngine(new Uint8Array(modelBuf));
