@@ -33,6 +33,20 @@ describe("BilingualG2P", () => {
     expect(ipa.length).toBeGreaterThan(25);
     expect(ipa.endsWith(".")).toBe(true);
   });
+
+  test("normalizes multiplication expressions like 4×4 in Chinese context", () => {
+    const a = g2p.ids("利用 4×4 向量寄存器完成矩阵乘法。");
+    const b = g2p.ids("利用四乘四向量寄存器完成矩阵乘法。");
+    expect(a.ipa).toBe(b.ipa);
+  });
+
+  test("pronounces hyphenated tech names, Runtime, and 轻量 accurately", () => {
+    const { ipa } = g2p.ids("针对 Chotu-TTS 优化 ONNX Runtime，实现极致轻量。");
+    expect(ipa).toContain("ʧˈOtu tˈitˌiˌɛs");
+    expect(ipa).toContain("ɹˈʌntˌIm");
+    // 轻量 -> qing1 liang4 (falling tone ↘ on liang, not rising ↗)
+    expect(ipa).toContain("lja↘ŋ");
+  });
 });
 
 describe("WAV & Voices", () => {

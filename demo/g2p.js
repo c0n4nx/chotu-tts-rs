@@ -60,6 +60,25 @@ const TECH_IPA = {
   KAFKA: "kˈɑfkə",
   FASTAPI: "fˈæstˌApˌiˌI",
   NEXTJS: "nˈɛkstʤˌAˌɛs",
+  RUNTIME: "ɹˈʌntˌIm",
+  CHOTU: "ʧˈOtu",
+  TTS: "tˈitˌiˌɛs",
+  FFT: "ˌɛfˌɛftˈi",
+  CDN: "sˌidˌiˈɛn",
+  WEBASSEMBLY: "wˈɛbəsˌɛmbli",
+  CARPLAY: "kˈɑɹplˌA",
+  MEDIASESSION: "mˈidijəsˌɛʃᵊn",
+  UNSAFE: "ˌʌnsˈAf",
+};
+
+const ZH_WORD_TONE_FIX = {
+  轻量: ["qing1", "liang4"],
+  重量: ["zhong4", "liang4"],
+  容量: ["rong2", "liang4"],
+  质量: ["zhi4", "liang4"],
+  能量: ["neng2", "liang4"],
+  流量: ["liu2", "liang4"],
+  批量: ["pi1", "liang4"],
 };
 
 const EN_LETTERS = {
@@ -123,6 +142,7 @@ function intToZh(n) {
 
 function normalizeZhNumbers(text) {
   if (!CJK_RE.test(text)) return text;
+  text = text.replace(/(\d+)\s*[×xX]\s*(\d+)/g, (_, a, b) => intToZh(parseInt(a, 10)) + "乘" + intToZh(parseInt(b, 10)));
   text = text.replace(/(\d+(?:\.\d+)?)%/g, (_, val) => {
     if (val.includes(".")) {
       const [a, b] = val.split(".", 2);
@@ -263,6 +283,7 @@ export class BilingualG2P {
     if (!w) return "";
     const up = w.toUpperCase();
     if (TECH_IPA[up]) return TECH_IPA[up];
+    if (isLetterAcronym(w)) return joinCompactEn([...w].map((c) => EN_LETTERS[c]));
     if (/^\d+$/.test(w)) {
       const n = parseInt(w, 10);
       if (this.enLex[w]) return this.enLex[w];
@@ -270,9 +291,9 @@ export class BilingualG2P {
     }
     const low = w.toLowerCase();
     if (this.enLex[low]) return this.enLex[low];
-    // Handle hyphenated words like ultra-low
-    if (low.includes("-")) {
-      return low.split("-").filter(Boolean).map((p) => this._enWordIpa(p)).join(" ");
+    // Handle hyphenated words like ultra-low or Chotu-TTS (preserve casing for acronyms!)
+    if (w.includes("-")) {
+      return w.split("-").filter(Boolean).map((p) => this._enWordIpa(p)).join(" ");
     }
     // Simple plural / past / gerund stemming fallback
     if (low.endsWith("s") && low.length > 3 && this.enLex[low.slice(0, -1)]) {
@@ -364,6 +385,13 @@ export class BilingualG2P {
         } else {
           charPy.push(null);
           if (pi < pyArr.length && pyArr[pi] === ch) pi += 1;
+        }
+      }
+      for (const [phrase, pys] of Object.entries(ZH_WORD_TONE_FIX)) {
+        let from = 0;
+        while ((from = cleanClause.indexOf(phrase, from)) !== -1) {
+          for (let k = 0; k < pys.length; k++) charPy[from + k] = pys[k];
+          from += phrase.length;
         }
       }
       const words = this._segmentZh(cleanClause);
