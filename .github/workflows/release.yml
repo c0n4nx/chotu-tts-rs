@@ -1,0 +1,96 @@
+name: Release (npm + GitHub Release)
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  release:
+    name: Build 64 KB WASM & Publish chotu-tts-web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify tag matches package.json version
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PKG_VER=$(node -p "require('./packages/chotu-tts-web/package.json').version")
+          echo "Tag version: ${TAG_VER} | package.json version: ${PKG_VER}"
+          if [ "${TAG_VER}" != "${PKG_VER}" ]; then
+            echo "::error::Tag version (${TAG_VER}) does not match packages/chotu-tts-web/package.json (${PKG_VER})"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Upgrade npm for OIDC Trusted Publishing support
+        run: npm install -g npm@latest && npm --version
+
+      - name: Install wasm-bindgen-cli (matching Cargo.lock) and binaryen
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq binaryen
+          WB_VER=$(python3 -c 'import json,subprocess; m=json.loads(subprocess.check_output(["cargo","metadata","--format-version","1","--all-features"])); print(next(p["version"] for p in m["packages"] if p["name"]=="wasm-bindgen"))')
+          echo "Using wasm-bindgen-cli v${WB_VER}"
+          if curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WB_VER}/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl.tar.gz" | tar -xz -C /tmp; then
+            sudo mv "/tmp/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl/wasm-bindgen" /usr/local/bin/wasm-bindgen
+          else
+            cargo install --locked wasm-bindgen-cli --version "${WB_VER}"
+          fi
+          wasm-bindgen --version
+          wasm-opt --version
+
+      - name: Run Rust tests & build 64 KB wasm32+simd128 runtime
+        run: |
+          cargo test --workspace
+          make build-wasm
+
+      - name: Build, test, and inspect chotu-tts-web npm package
+        working-directory: packages/chotu-tts-web
+        run: |
+          cp ../../LICENSE ./LICENSE
+          cp ../../NOTICE ./NOTICE
+          bun install
+          bun run typecheck
+          bun test
+          bun run build
+          npm pack --dry-run
+
+      - name: Publish chotu-tts-web to npm (OIDC Trusted Publishing or NPM_TOKEN)
+        working-directory: packages/chotu-tts-web
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "${NODE_AUTH_TOKEN}" ]; then
+            npm publish --access public --provenance
+          else
+            # npm >= 11.5 exchanges GitHub Actions OIDC token automatically when
+            # Trusted Publishing is configured for chotu-tts-web on npmjs.com.
+            unset NODE_AUTH_TOKEN
+            npm publish --access public --provenance
+          fi
+
+      - name: Create GitHub Release with WASM artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            packages/chotu-tts-web/wasm/chotu_tts_core_bg.wasm \
+            packages/chotu-tts-web/wasm/chotu_tts_core.js \
+            --title "chotu-tts-rs ${GITHUB_REF_NAME}" \
+            --generate-notes

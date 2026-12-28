@@ -3,6 +3,8 @@
 packages/*/node_modules/
 packages/*/dist/
 packages/*/wasm/
+packages/*/LICENSE
+packages/*/NOTICE
 demo/vendor/*.wasm
 demo/vendor/chotu_tts_core*
 demo/models/*.ctts

@@ -7,19 +7,18 @@ export { BilingualG2P, StreamingAudioPlayer, VOICES, SAMPLE_RATE, concatPcm, enc
 export type { G2PResult, ZhPinyinTable } from "./g2p.js";
 export type { VoiceId, VoiceInfo } from "./voices.js";
 
-const DEFAULT_HF_BASE =
-  "https://huggingface.co/mlpupil/chotu-v03-bilingual-ckpt/resolve/main";
-const DEFAULT_SPACE_DATA =
-  "https://mlpupil-chotu-tts-bilingual.static.hf.space";
+const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/chotu-tts-rs";
 
 export interface ChotuTTSOptions {
   /** Model weight precision: `"i8"` (909 KB, default) or `"fp32"` (3.33 MB, bit-exact lossless). */
   precision?: "i8" | "fp32";
-  /** URL to the `.ctts` weight blob. Defaults to Hugging Face CDN. */
+  /** Base URL hosting `models/` and `data/` (default: GitHub Pages CDN `https://tyrchen.github.io/chotu-tts-rs`). */
+  assetBaseUrl?: string;
+  /** Explicit URL to the `.ctts` weight blob. */
   modelUrl?: string;
-  /** URL to the 64 KB `chotu_tts_core_bg.wasm` binary. */
-  wasmUrl?: string;
-  /** URL to the `chotu_tts_core.js` wasm-bindgen module. */
+  /** Explicit URL to the 64 KB `chotu_tts_core_bg.wasm` binary (defaults to the bundled package asset). */
+  wasmUrl?: string | URL;
+  /** Explicit URL to `chotu_tts_core.js` (defaults to the bundled package module). */
   wasmJsUrl?: string;
   /** Base URL containing `<voice>.bin` (896 B each). */
   voicesBaseUrl?: string;
@@ -74,7 +73,7 @@ interface WasmModuleExports {
 }
 
 /**
- * High-level browser SDK for zero-backend Chotu-TTS v0.3 Bilingual powered by the 64 KB
+ * High-level browser SDK for zero-backend Chotu-TTS v0.3 Bilingual powered by the bundled 64 KB
  * pure-Rust `wasm32 + simd128` engine (`chotu-tts-core`).
  */
 export class ChotuTTS {
@@ -103,22 +102,24 @@ export class ChotuTTS {
     this.simdEnabled = simdEnabled;
   }
 
-  /** Loads the 64 KB WASM SIMD engine, compact `.ctts` weights, and bilingual G2P lexicons. */
+  /** Loads the bundled 64 KB WASM SIMD engine, compact `.ctts` weights, and bilingual G2P lexicons. */
   static async create(opts: ChotuTTSOptions = {}): Promise<ChotuTTS> {
     const precision = opts.precision ?? "i8";
+    const base = (opts.assetBaseUrl ?? DEFAULT_ASSET_BASE).replace(/\/$/, "");
     const modelUrl =
       opts.modelUrl ??
-      `${DEFAULT_HF_BASE}/wasm/${precision === "fp32" ? "chotu_v0_3_stream_fp32.ctts" : "chotu_v0_3_stream_i8.ctts"}`;
-    const wasmJsUrl = opts.wasmJsUrl ?? `${DEFAULT_HF_BASE}/wasm/tensa_chotu_tts_wasm.js`;
-    const wasmUrl = opts.wasmUrl ?? `${DEFAULT_HF_BASE}/wasm/tensa_chotu_tts_wasm_bg.wasm`;
-    const voicesBaseUrl =
-      opts.voicesBaseUrl ?? `${DEFAULT_HF_BASE}/export_v13_s2_champion_10spk/voices`;
-    const vocabUrl = opts.vocabUrl ?? `${DEFAULT_HF_BASE}/export_v13_s2_champion_10spk/vocab.json`;
-    const zhTableUrl = opts.zhTableUrl ?? `${DEFAULT_SPACE_DATA}/data/zh_pinyin_ipa.json`;
-    const enLexiconUrl = opts.enLexiconUrl ?? `${DEFAULT_SPACE_DATA}/data/en_lexicon.json`;
+      `${base}/models/${precision === "fp32" ? "chotu_v0_3_stream_fp32.ctts" : "chotu_v0_3_stream_i8.ctts"}`;
+    const voicesBaseUrl = opts.voicesBaseUrl ?? `${base}/models/voices`;
+    const vocabUrl = opts.vocabUrl ?? `${base}/models/vocab.json`;
+    const zhTableUrl = opts.zhTableUrl ?? `${base}/data/zh_pinyin_ipa.json`;
+    const enLexiconUrl = opts.enLexiconUrl ?? `${base}/data/en_lexicon.json`;
+
+    const wasmJsTarget = opts.wasmJsUrl ?? "../wasm/chotu_tts_core.js";
+    const wasmBinTarget =
+      opts.wasmUrl ?? new URL("../wasm/chotu_tts_core_bg.wasm", import.meta.url);
 
     const [wasmMod, modelBuf, vocab, zhTable, enLex] = await Promise.all([
-      import(/* @vite-ignore */ wasmJsUrl) as Promise<WasmModuleExports>,
+      import(/* @vite-ignore */ wasmJsTarget) as Promise<WasmModuleExports>,
       fetch(modelUrl).then((r) => {
         if (!r.ok) throw new Error(`Failed to fetch model ${modelUrl}: ${r.status}`);
         return r.arrayBuffer();
@@ -128,7 +129,7 @@ export class ChotuTTS {
       fetch(enLexiconUrl).then((r) => r.json() as Promise<Record<string, string>>),
     ]);
 
-    await wasmMod.default({ module_or_path: wasmUrl });
+    await wasmMod.default({ module_or_path: wasmBinTarget });
     const engine = new wasmMod.WasmChotuEngine(new Uint8Array(modelBuf));
     const simd = wasmMod.WasmChotuEngine.isSimdEnabled();
     const g2p = new BilingualG2P(vocab, zhTable, enLex);

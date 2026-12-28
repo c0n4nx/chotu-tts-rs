@@ -39,12 +39,16 @@ chotu-tts-rs/
 
 ## 快速上手
 
-### 1. 浏览器 TypeScript SDK（`@tyrchen/chotu-tts-web`）
+### 1. 浏览器 TypeScript SDK（`chotu-tts-web`）
+
+```bash
+npm install chotu-tts-web
+```
 
 ```ts
-import { ChotuTTS } from "@tyrchen/chotu-tts-web";
+import { ChotuTTS } from "chotu-tts-web";
 
-const tts = await ChotuTTS.create({ precision: "i8" }); // 64 KB WASM + 909 KB 权重
+const tts = await ChotuTTS.create({ precision: "i8" }); // 包内自带 64 KB WASM + 909 KB 权重
 
 // 边推理边直放（< 10 ms 首包，内置防削波限幅器）
 await tts.speak("我们用 Rust 在浏览器里运行不到 1 MB 的中英双语流式语音合成。", {
