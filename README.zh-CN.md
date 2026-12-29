@@ -72,7 +72,7 @@ make demo
 
 ### 3. 训练与自定义音色微调
 
-GPU 训练（Apple Silicon Metal & NVIDIA CUDA）使用 [`tyrchen/tensa`](https://github.com/tyrchen/tensa) 中的 `tensa-chotu-tts` 插件。完整的 `v13_s2_clean` 训练配方（冻结原版声码器防电音 + `dur_head` 停顿校准）与公开 14.7 小时数据集见 [`training/README.md`](./training/README.md)。
+GPU 训练（Apple Silicon Metal & NVIDIA CUDA）使用本仓库独立工作区 [`training/chotu-tts-train/`](./training/chotu-tts-train/)，底层基于 [`crates.io` 的 `tensa`](https://crates.io/crates/tensa)（复用 `tensa-audio-train` 可微多分辨率 STFT / Log-Mel 损失）。完整的 `v13_s2_clean` 训练配方（冻结原版声码器防电音 + `dur_head` 停顿校准）与公开 14.7 小时数据集见 [`training/README.md`](./training/README.md)。
 
 ---
 

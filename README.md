@@ -63,6 +63,10 @@ for await (const chunk of tts.stream("Hello from pure Rust WebAssembly SIMD!", {
 
 ### 2. Rust Core (`chotu-tts-core`)
 
+```bash
+cargo add chotu-tts-core
+```
+
 ```rust
 use chotu_tts_core::ChotuStreamEngine;
 
@@ -96,7 +100,7 @@ uv run --with torch --with numpy \
 
 ### 5. Training & Custom Voices
 
-GPU training (Apple Silicon Metal & NVIDIA CUDA) is powered by the `tensa-chotu-tts` plugin in [`tyrchen/tensa`](https://github.com/tyrchen/tensa). See [`training/README.md`](./training/README.md) for the exact `v13_s2_clean` recipe (frozen upstream vocoder + native `dur_head` pause calibration) and public 14.7 h dataset links.
+GPU training (Apple Silicon Metal & NVIDIA CUDA) lives in the standalone Rust trainer [`training/chotu-tts-train/`](./training/chotu-tts-train/), powered by [`tensa`](https://crates.io/crates/tensa) (`tensa-audio-train` for differentiable Multi-Resolution STFT / Log-Mel losses). See [`training/README.md`](./training/README.md) for the exact `v13_s2_clean` recipe (frozen upstream vocoder + native `dur_head` pause calibration) and public 14.7 h dataset links.
 
 ---
 

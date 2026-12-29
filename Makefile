@@ -1,4 +1,4 @@
-.PHONY: check test clippy fmt build-wasm build-web pack-lexicon fetch-weights demo
+.PHONY: check test clippy fmt build-wasm build-web pack-lexicon fetch-weights demo publish-crate
 
 WASM_BINDGEN ?= wasm-bindgen
 WASM_OUT_DIR := packages/chotu-tts-web/wasm
@@ -49,3 +49,6 @@ demo: build-wasm fetch-weights
 	python3 -m http.server 8787 --directory demo
 
 check: fmt clippy build-web test
+
+publish-crate:
+	cargo publish -p chotu-tts-core
