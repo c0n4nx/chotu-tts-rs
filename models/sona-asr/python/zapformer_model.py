@@ -911,12 +911,14 @@ class StatelessDecoder(nn.Module):
     def forward(self, y: Tensor, need_pad: bool = True) -> Tensor:
         """y: (B, U) int64 -> (B, U, decoder_dim) if need_pad else (B, 1, decoder_dim)."""
         y = y.to(torch.int64)
+        if self.context_size > 1 and need_pad:
+            # Left-pad token IDs with blank_id BEFORE embedding lookup so u=0..context_size-2
+            # match greedy/beam inference (`ctx = [blank_id] * context_size`) bit-for-bit!
+            y = F.pad(y, (self.context_size - 1, 0), value=self.blank_id)
         emb = self.embedding(y.clamp(min=0)) * (y >= 0).unsqueeze(-1)
         if self.context_size > 1:
-            x = emb.permute(0, 2, 1)  # (B, D, U)
-            if need_pad:
-                x = F.pad(x, (self.context_size - 1, 0))
-            else:
+            x = emb.permute(0, 2, 1)  # (B, D, U + context_size - 1) if need_pad else (B, D, context_size)
+            if not need_pad:
                 assert x.size(-1) == self.context_size, f"Expected {self.context_size} ctx tokens, got {x.size(-1)}"
             h1 = F.relu(self.conv(x))
             if self.dec_conv2_k > 1:
@@ -1143,6 +1145,49 @@ def compute_pruned_offsets(
     # Clamp to valid tensor bounds even for padded frames
     u0 = u0.clamp(min=0, max=max(0, u_max + 1 - s_eff))
     return u0
+
+
+@torch.no_grad()
+def compute_ctc_guided_offsets(
+    ctc_logits: Optional[Tensor],
+    enc_lens: Tensor,
+    target_lens: Tensor,
+    t_max: int,
+    u_max: int,
+    s_range: int,
+    blank_id: int = 0,
+) -> Tensor:
+    """Compute alignment-guided pruning window offsets `(B, T)` using CTC non-blank posterior mass.
+
+    Tracks leading/trailing silence and mid-utterance pauses accurately (unlike a rigid linear
+    diagonal), while smoothly falling back to linear alignment in early steps and guaranteeing
+    `(0, 0)` and `(t_len - 1, u_len)` reachability.
+    """
+    if ctc_logits is None or u_max <= 0:
+        return compute_pruned_offsets(enc_lens, target_lens, t_max, u_max, s_range)
+    device = enc_lens.device
+    b_size = enc_lens.shape[0]
+    s_eff = min(s_range, u_max + 1)
+    if s_eff >= u_max + 1:
+        return torch.zeros((b_size, t_max), dtype=torch.long, device=device)
+
+    probs_blank = F.softmax(ctc_logits.detach().float(), dim=-1)[:, :, blank_id]  # (B, T)
+    t_idx = torch.arange(t_max, device=device, dtype=torch.long).unsqueeze(0)  # (1, T)
+    valid_t = (t_idx < enc_lens.unsqueeze(1)).float()
+    # Non-blank activity + small uniform floor (0.06) so early steps remain smoothly connected
+    nb = ((1.0 - probs_blank).clamp(0.0, 1.0) + 0.06) * valid_t
+    cum_nb = torch.cumsum(nb, dim=1)
+    last_idx = (enc_lens - 1).clamp(min=0, max=t_max - 1).unsqueeze(1)
+    total_nb = cum_nb.gather(1, last_idx).clamp(min=1e-4)
+    u_hat = (cum_nb / total_nb) * target_lens.to(torch.float32).unsqueeze(1)
+    u0 = torch.floor(u_hat - (s_eff // 2)).to(torch.long)
+    max_u0 = (target_lens + 1 - s_eff).clamp(min=0).unsqueeze(1)
+    u0 = torch.minimum(torch.maximum(u0, torch.zeros_like(u0)), max_u0)
+    # Guarantee (0, 0) is inside t=0 and (t_len-1, u_len) is inside t=t_len-1
+    u0[:, 0] = 0
+    end_mask = t_idx >= (enc_lens - 1).clamp(min=0).unsqueeze(1)
+    u0 = torch.where(end_mask, max_u0.expand_as(u0), u0)
+    return u0.clamp(min=0, max=max(0, u_max + 1 - s_eff))
 
 
 def _log_add_exp_safe(a: Tensor, b: Tensor) -> Tensor:

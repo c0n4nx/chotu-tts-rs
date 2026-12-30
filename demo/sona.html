@@ -14,6 +14,7 @@
       --accent: #4f8cff;
       --accent-2: #2dd4bf;
       --danger: #f87171;
+      --warn: #fbbf24;
     }
     * { box-sizing: border-box; }
     body {
@@ -61,13 +62,21 @@
       border-radius: 8px; padding: 7px 10px; font-size: 13px;
     }
     .check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+    .meter-wrap {
+      height: 8px; width: 100%; background: #0b0d13; border: 1px solid var(--border);
+      border-radius: 999px; overflow: hidden;
+    }
+    .meter-bar {
+      height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent-2), var(--accent), var(--warn));
+      transition: width 0.06s linear;
+    }
     .drop {
-      border: 1.5px dashed var(--border); border-radius: 12px; padding: 20px; text-align: center;
+      border: 1.5px dashed var(--border); border-radius: 12px; padding: 18px; text-align: center;
       color: var(--muted); font-size: 13px; transition: border-color 0.15s, background 0.15s;
     }
     .drop.over { border-color: var(--accent); background: rgba(79, 140, 255, 0.08); color: var(--text); }
     .output {
-      min-height: 150px; background: #0b0d13; border: 1px solid var(--border); border-radius: 12px;
+      min-height: 140px; background: #0b0d13; border: 1px solid var(--border); border-radius: 12px;
       padding: 16px; font-size: 18px; line-height: 1.65; white-space: pre-wrap; word-break: break-word;
     }
     .stats { display: flex; flex-wrap: wrap; gap: 16px; font-size: 12px; color: var(--muted); }
@@ -92,7 +101,7 @@
 
     <div class="grid">
       <section class="card">
-        <h2>1. 模型加载（.tzf / .tzf.gz）</h2>
+        <h2>1. 模型加载与推理参数</h2>
         <div class="row">
           <button class="primary" id="btn-load-default">加载默认模型（sona_micro_rvq_4m.tzf）</button>
           <label class="btn" for="file-model">选择本地 .tzf / .tzf.gz</label>
@@ -107,19 +116,26 @@
           </label>
           <label class="check">
             <input type="checkbox" id="chk-agc" checked />
-            自动增益 AGC（增强小声麦克风）
+            自动增益 AGC
+          </label>
+          <label class="check">
+            <input type="checkbox" id="chk-vad" checked />
+            自动裁切首尾静音 (VAD)
           </label>
         </div>
         <div class="status" id="model-status">正在初始化 WASM SIMD128 引擎…</div>
       </section>
 
       <section class="card">
-        <h2>2. 麦克风录音或拖入音频</h2>
+        <h2>2. 麦克风录音 / 内置测试样例 / 拖入音频</h2>
         <div class="row">
           <button class="primary" id="btn-mic" disabled>开始麦克风录音</button>
-          <label class="btn" for="file-audio">选择音频文件 (WAV/MP3/M4A)</label>
+          <button id="btn-sample-zh" disabled>测试中文样例</button>
+          <button id="btn-sample-en" disabled>测试英文样例</button>
+          <label class="btn" for="file-audio">选择音频文件</label>
           <input id="file-audio" type="file" accept="audio/*" />
         </div>
+        <div class="meter-wrap" title="麦克风实时音量"><div class="meter-bar" id="meter-bar"></div></div>
         <div class="drop" id="drop-zone">将任意音频文件（或 .tzf / .tzf.gz 权重）拖放到此处</div>
         <audio id="player" controls style="width: 100%; display: none;"></audio>
       </section>
@@ -129,7 +145,8 @@
       <h2>3. 识别结果</h2>
       <div class="output" id="output">等待加载模型并输入语音…</div>
       <div class="stats" id="stats">
-        <span>音频时长：<strong id="st-dur">-</strong></span>
+        <span>输入时长：<strong id="st-dur">-</strong></span>
+        <span>送模 RMS：<strong id="st-rms">-</strong></span>
         <span>推理耗时：<strong id="st-ms">-</strong></span>
         <span>实时倍率：<strong id="st-xrt">-</strong></span>
         <span>Token 数：<strong id="st-toks">-</strong></span>
@@ -142,26 +159,86 @@
 
     const $ = (id) => document.getElementById(id);
     let engine = null;
-    let wasmReady = false;
     let mediaStream = null;
     let audioCtx = null;
     let scriptNode = null;
+    let muteGain = null;
     let recChunks = [];
     let recSampleRate = 16000;
+    let lastBlobUrl = null;
 
-    function resampleTo16k(pcm, inSr) {
+    async function resampleTo16k(pcm, inSr) {
       if (Math.round(inSr) === 16000) return pcm;
-      const ratio = inSr / 16000;
-      const outLen = Math.max(1, Math.round(pcm.length / ratio));
-      const out = new Float32Array(outLen);
-      for (let i = 0; i < outLen; i++) {
-        const pos = i * ratio;
-        const i0 = Math.min(pcm.length - 1, Math.floor(pos));
-        const i1 = Math.min(pcm.length - 1, i0 + 1);
-        const f = pos - i0;
-        out[i] = pcm[i0] * (1 - f) + pcm[i1] * f;
+      const outLen = Math.max(1, Math.round((pcm.length * 16000) / inSr));
+      const offline = new OfflineAudioContext(1, outLen, 16000);
+      const buf = offline.createBuffer(1, pcm.length, inSr);
+      buf.copyToChannel(pcm, 0);
+      const src = offline.createBufferSource();
+      src.buffer = buf;
+      src.connect(offline.destination);
+      src.start(0);
+      const rendered = await offline.startRendering();
+      return rendered.getChannelData(0);
+    }
+
+    function trimLeadingTrailingSilence(pcm, sr = 16000) {
+      const win = Math.floor(sr * 0.02); // 20 ms
+      const nFrames = Math.floor(pcm.length / win);
+      if (nFrames < 6) return pcm;
+      const rms = new Float32Array(nFrames);
+      let maxRms = 0;
+      for (let i = 0; i < nFrames; i++) {
+        let s = 0;
+        const base = i * win;
+        for (let j = 0; j < win; j++) { const v = pcm[base + j]; s += v * v; }
+        rms[i] = Math.sqrt(s / win);
+        if (rms[i] > maxRms) maxRms = rms[i];
       }
-      return out;
+      if (maxRms < 5e-4) return pcm;
+      const sorted = Float32Array.from(rms).sort();
+      const noiseFloor = sorted[Math.floor(nFrames * 0.15)];
+      const thresh = Math.max(noiseFloor * 2.5, maxRms * 0.08, 0.002);
+      let first = 0;
+      let last = nFrames - 1;
+      while (first < nFrames && rms[first] < thresh) first++;
+      while (last > first && rms[last] < thresh) last--;
+      if (first >= last) return pcm;
+      const padFrames = 6; // 120 ms pad
+      const s0 = Math.max(0, (first - padFrames) * win);
+      const s1 = Math.min(pcm.length, (last + 1 + padFrames) * win);
+      return pcm.slice(s0, s1);
+    }
+
+    function encodeWav16k(pcm) {
+      const buf = new ArrayBuffer(44 + pcm.length * 2);
+      const v = new DataView(buf);
+      const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) v.setUint8(off + i, s.charCodeAt(i)); };
+      writeStr(0, "RIFF");
+      v.setUint32(4, 36 + pcm.length * 2, true);
+      writeStr(8, "WAVE");
+      writeStr(12, "fmt ");
+      v.setUint32(16, 16, true);
+      v.setUint16(20, 1, true);
+      v.setUint16(22, 1, true);
+      v.setUint32(24, 16000, true);
+      v.setUint32(28, 32000, true);
+      v.setUint16(32, 2, true);
+      v.setUint16(34, 16, true);
+      writeStr(36, "data");
+      v.setUint32(40, pcm.length * 2, true);
+      for (let i = 0; i < pcm.length; i++) {
+        const s = Math.max(-1, Math.min(1, pcm[i]));
+        v.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      }
+      return new Blob([buf], { type: "audio/wav" });
+    }
+
+    function showAudioPlayback(blob) {
+      if (lastBlobUrl) URL.revokeObjectURL(lastBlobUrl);
+      lastBlobUrl = URL.createObjectURL(blob);
+      const player = $("player");
+      player.src = lastBlobUrl;
+      player.style.display = "block";
     }
 
     async function maybeGunzip(buf) {
@@ -187,7 +264,9 @@
       $("badge-model").classList.add("ok");
       $("model-status").textContent = `模型已就绪（${label}，加载耗时 ${ms} ms，tied=${info.tiedOutputEmbed}）`;
       $("btn-mic").disabled = false;
-      $("output").textContent = "模型已加载，请点击“开始麦克风录音”或拖入音频文件。";
+      $("btn-sample-zh").disabled = false;
+      $("btn-sample-en").disabled = false;
+      $("output").textContent = "模型已加载，请点击“开始麦克风录音”、“测试中文/英文样例”或拖入音频。";
     }
 
     async function loadDefaultModel() {
@@ -204,8 +283,13 @@
       $("model-status").textContent = "未找到默认模型 ./models/sona_micro_rvq_4m.tzf，请点击“选择本地 .tzf / .tzf.gz”拖入权重。";
     }
 
-    function runTranscribe(pcm16k) {
+    function runTranscribe(rawPcm16k, note = "") {
       if (!engine) { $("output").textContent = "请先加载模型。"; return; }
+      const useVad = $("chk-vad").checked;
+      const pcm16k = useVad ? trimLeadingTrailingSilence(rawPcm16k, 16000) : rawPcm16k;
+      let sumSq = 0;
+      for (let i = 0; i < pcm16k.length; i++) sumSq += pcm16k[i] * pcm16k[i];
+      const rms = Math.sqrt(sumSq / Math.max(1, pcm16k.length));
       const beam = parseInt($("sel-beam").value, 10) || 1;
       const agc = $("chk-agc").checked;
       const t0 = performance.now();
@@ -215,30 +299,39 @@
       const ms = performance.now() - t0;
       const res = JSON.parse(json);
       const dur = pcm16k.length / 16000;
+      const rawDur = rawPcm16k.length / 16000;
       const xrt = ms > 0 ? (dur * 1000) / ms : 0;
-      $("output").textContent = res.text || "（静音 / 无识别文本）";
-      $("st-dur").textContent = `${dur.toFixed(2)} s`;
+      const text = res.text || "（静音 / 无识别文本）";
+      $("output").textContent = note ? `${text}\n\n[${note}]` : text;
+      $("st-dur").textContent = useVad && Math.abs(rawDur - dur) > 0.1
+        ? `${dur.toFixed(2)} s (原始 ${rawDur.toFixed(2)} s)`
+        : `${dur.toFixed(2)} s`;
+      $("st-rms").textContent = `${rms.toFixed(4)} (${(20 * Math.log10(Math.max(rms, 1e-6))).toFixed(1)} dBFS)`;
       $("st-ms").textContent = `${ms.toFixed(1)} ms`;
       $("st-xrt").textContent = `${xrt.toFixed(1)}× RT`;
       $("st-toks").textContent = `${(res.tokens || []).length}`;
     }
 
-    async function decodeAudioFile(file) {
-      const url = URL.createObjectURL(file);
-      const player = $("player");
-      player.src = url;
-      player.style.display = "block";
-      const arr = await file.arrayBuffer();
+    async function decodeAudioBuffer(arr, blob, note = "") {
+      showAudioPlayback(blob);
       const ctx = new AudioContext();
-      const decoded = await ctx.decodeAudioData(arr);
+      const decoded = await ctx.decodeAudioData(arr.slice(0));
       const mono = new Float32Array(decoded.length);
       for (let c = 0; c < decoded.numberOfChannels; c++) {
         const ch = decoded.getChannelData(c);
         for (let i = 0; i < mono.length; i++) mono[i] += ch[i] / decoded.numberOfChannels;
       }
-      const pcm16k = resampleTo16k(mono, decoded.sampleRate);
       await ctx.close();
-      runTranscribe(pcm16k);
+      const pcm16k = await resampleTo16k(mono, decoded.sampleRate);
+      runTranscribe(pcm16k, note);
+    }
+
+    async function runSample(url, expected) {
+      $("output").textContent = `正在加载测试样例 ${url}…`;
+      const res = await fetch(url);
+      if (!res.ok) { $("output").textContent = `样例加载失败: ${res.status}`; return; }
+      const arr = await res.arrayBuffer();
+      await decodeAudioBuffer(arr, new Blob([arr], { type: "audio/wav" }), `参考文本：${expected}`);
     }
 
     async function toggleMic() {
@@ -246,7 +339,9 @@
       if (mediaStream) {
         btn.classList.remove("recording");
         btn.textContent = "开始麦克风录音";
+        $("meter-bar").style.width = "0%";
         scriptNode?.disconnect();
+        muteGain?.disconnect();
         mediaStream.getTracks().forEach((t) => t.stop());
         mediaStream = null;
         await audioCtx?.close();
@@ -255,34 +350,54 @@
         const merged = new Float32Array(total);
         let off = 0;
         for (const c of recChunks) { merged.set(c, off); off += c.length; }
-        runTranscribe(resampleTo16k(merged, recSampleRate));
+        const pcm16k = await resampleTo16k(merged, recSampleRate);
+        showAudioPlayback(encodeWav16k(pcm16k));
+        runTranscribe(pcm16k);
         return;
       }
       recChunks = [];
-      mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true },
+      });
       audioCtx = new AudioContext();
+      if (audioCtx.state === "suspended") await audioCtx.resume();
       recSampleRate = audioCtx.sampleRate;
       const src = audioCtx.createMediaStreamSource(mediaStream);
       scriptNode = audioCtx.createScriptProcessor(4096, 1, 1);
+      muteGain = audioCtx.createGain();
+      muteGain.gain.value = 0;
       scriptNode.onaudioprocess = (e) => {
-        recChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+        const ch = new Float32Array(e.inputBuffer.getChannelData(0));
+        recChunks.push(ch);
+        let s = 0;
+        for (let i = 0; i < ch.length; i++) s += ch[i] * ch[i];
+        const rms = Math.sqrt(s / ch.length);
+        const pct = Math.min(100, Math.round(rms * 400));
+        $("meter-bar").style.width = `${pct}%`;
       };
       src.connect(scriptNode);
-      scriptNode.connect(audioCtx.destination);
+      scriptNode.connect(muteGain);
+      muteGain.connect(audioCtx.destination);
       btn.classList.add("recording");
       btn.textContent = "停止录音并识别";
-      $("output").textContent = "正在录音… 说完后点击“停止录音并识别”。";
+      $("output").textContent = `正在录音 (${recSampleRate} Hz → 16 kHz sinc 重采样)… 说完后点击“停止录音并识别”。`;
     }
 
     $("btn-load-default").addEventListener("click", loadDefaultModel);
     $("btn-mic").addEventListener("click", toggleMic);
+    $("btn-sample-zh").addEventListener("click", () =>
+      runSample("./samples/zh_demo.wav", "今天天气非常好，我们一起去公园散步吧。")
+    );
+    $("btn-sample-en").addEventListener("click", () =>
+      runSample("./samples/en_demo.wav", "Hello world, this is a quick test of the speech recognition engine.")
+    );
     $("file-model").addEventListener("change", async (e) => {
       const f = e.target.files?.[0];
       if (f) await loadModelBytes(await f.arrayBuffer(), f.name);
     });
     $("file-audio").addEventListener("change", async (e) => {
       const f = e.target.files?.[0];
-      if (f) await decodeAudioFile(f);
+      if (f) await decodeAudioBuffer(await f.arrayBuffer(), f);
     });
     const dz = $("drop-zone");
     dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("over"); });
@@ -294,13 +409,12 @@
       if (f.name.endsWith(".tzf") || f.name.endsWith(".tzf.gz")) {
         await loadModelBytes(await f.arrayBuffer(), f.name);
       } else {
-        await decodeAudioFile(f);
+        await decodeAudioBuffer(await f.arrayBuffer(), f);
       }
     });
 
     (async () => {
       await initWasm({ module_or_path: "./vendor/sona_asr_core_bg.wasm" });
-      wasmReady = true;
       const simd = WasmSonaAsrEngine.isSimdEnabled();
       $("badge-simd").textContent = `WASM SIMD128: ${simd ? "ON" : "OFF"}`;
       if (simd) $("badge-simd").classList.add("ok");

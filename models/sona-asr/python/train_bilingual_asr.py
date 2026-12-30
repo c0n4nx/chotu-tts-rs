@@ -65,6 +65,7 @@ from zapformer_model import (  # noqa: E402
     ZapformerAsrModel,
     ZapformerConfig,
     attach_qat,
+    compute_ctc_guided_offsets,
     compute_ctc_loss,
     compute_kd_loss,
     compute_pruned_offsets,
@@ -371,9 +372,32 @@ def load_hf_bilingual_corpora(
     np_rng = np.random.default_rng(seed)
     for split_tag, target_list, count in [("train", train_pool, n_sil_train), ("eval", eval_pool, n_sil_eval)]:
         for i in range(count):
-            dur_samples = int(rng.uniform(0.5, 2.0) * 16000)
-            amp = float(rng.choice([0.0, 1e-4, 5e-4, 2e-3]))
-            pcm = (np_rng.standard_normal(dur_samples).astype(np.float32) * amp)
+            dur_samples = int(rng.uniform(0.5, 2.5) * 16000)
+            kind = i % 4
+            if kind == 0:
+                # Digital silence / ultra-quiet floor
+                amp = float(rng.choice([0.0, 1e-4, 5e-4]))
+                pcm = (np_rng.standard_normal(dur_samples).astype(np.float32) * amp)
+            elif kind == 1:
+                # Broadband mic hiss (-45 to -28 dBFS)
+                amp = float(rng.uniform(1e-3, 1.5e-2))
+                pcm = (np_rng.standard_normal(dur_samples).astype(np.float32) * amp)
+            elif kind == 2:
+                # Pink/brown low-frequency room & laptop fan rumble
+                white = np_rng.standard_normal(dur_samples).astype(np.float32)
+                brown = np.cumsum(white)
+                brown -= brown.mean()
+                brown /= max(1e-6, float(np.std(brown)))
+                pcm = (brown * float(rng.uniform(2e-3, 2.5e-2))).astype(np.float32)
+            else:
+                # 50/60 Hz mains hum + gentle room noise
+                t_s = np.arange(dur_samples, dtype=np.float32) / 16000.0
+                f0 = float(rng.choice([50.0, 60.0]))
+                hum = np.sin(2.0 * math.pi * f0 * t_s) + 0.4 * np.sin(4.0 * math.pi * f0 * t_s)
+                pcm = (
+                    hum * float(rng.uniform(1e-3, 1.2e-2))
+                    + np_rng.standard_normal(dur_samples).astype(np.float32) * float(rng.uniform(5e-4, 6e-3))
+                ).astype(np.float32)
             feats = fbank(pcm).astype(np.float16)
             utt_id = f"sil_{split_tag}_{i}"
             if wav_export_dir is not None:
@@ -400,24 +424,107 @@ def load_hf_bilingual_corpora(
 _FBANK_PAD_VAL = float(math.log(float(np.finfo(np.float32).eps)))
 
 
-def apply_spec_augment(feats: torch.Tensor, feat_lens: Optional[torch.Tensor] = None, freq_masks: int = 2, time_masks: int = 2) -> torch.Tensor:
-    """Kaldi-safe SpecAugment on (B, T, F) log-mel features (fills with per-utterance mean, NEVER 0.0!)."""
-    x = feats.clone()
-    b, t, f = x.shape
+def apply_spec_augment(
+    feats: torch.Tensor,
+    feat_lens: Optional[torch.Tensor] = None,
+    target_lens: Optional[torch.Tensor] = None,
+    freq_masks: int = 2,
+    time_masks: int = 2,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Real-mic acoustic augmentation + Kaldi-safe SpecAugment on `(B, T, 80)` log-mel features:
+    1. Random leading (0..80 frames = 0..0.8s) & trailing (0..50 frames) silence/room-noise padding
+       so CausalSequenceNorm & WeightedMean stay immune to pre-speech browser/mic silence.
+    2. Exact power-domain additive colored background noise (`logaddexp(feats, noise_mel)`).
+    3. Random gain shift (`-15 dB` to `+11 dB` via additive log-mel offset) & mic EQ tilt.
+    4. Mean-filled SpecAugment (NEVER fills with 0.0!).
+    """
+    b, t, f = feats.shape
+    device = feats.device
+    lens = feat_lens.clone() if feat_lens is not None else torch.full((b,), t, dtype=torch.long, device=device)
+
+    # 1. Random leading/trailing silence or room-noise padding (on speech utterances)
+    lead_pads = [0] * b
+    trail_pads = [0] * b
+    new_max_t = t
     for i in range(b):
-        ti = int(feat_lens[i].item()) if feat_lens is not None else t
-        if ti < 8:
+        ti = int(lens[i].item())
+        is_speech = target_lens is None or int(target_lens[i].item()) > 0
+        if is_speech and ti >= 16 and random.random() < 0.55:
+            lp = random.randint(8, 80) if random.random() < 0.85 else 0
+            tp = random.randint(5, 50) if random.random() < 0.70 else 0
+            lead_pads[i] = lp
+            trail_pads[i] = tp
+            new_max_t = max(new_max_t, ti + lp + tp)
+
+    x = torch.full((b, new_max_t, f), _FBANK_PAD_VAL, dtype=feats.dtype, device=device)
+    freq_axis = torch.linspace(-1.0, 1.0, f, dtype=feats.dtype, device=device)  # (80,)
+
+    for i in range(b):
+        ti = int(lens[i].item())
+        lp = lead_pads[i]
+        tp = trail_pads[i]
+        seg = feats[i, :ti, :].clone()
+        is_speech = target_lens is None or int(target_lens[i].item()) > 0
+
+        # 2. Random gain shift (log-mel shift == exact waveform amplitude scaling!)
+        if is_speech and ti >= 8 and random.random() < 0.75:
+            gain_shift = random.uniform(-3.5, 2.5)
+            seg = (seg + gain_shift).clamp(min=_FBANK_PAD_VAL)
+
+        # 3. Random microphone EQ tilt across mel bins
+        if is_speech and ti >= 8 and random.random() < 0.50:
+            slope = random.uniform(-1.5, 1.5)
+            curve = random.uniform(-0.6, 0.6)
+            eq = slope * freq_axis + curve * (freq_axis * freq_axis - 0.33)
+            seg = (seg + eq.unsqueeze(0)).clamp(min=_FBANK_PAD_VAL)
+
+        # Build padded utterance (leading + speech + trailing)
+        tot_i = ti + lp + tp
+        if lp > 0 or tp > 0:
+            if random.random() < 0.70:
+                # Realistic colored room/mic ambient noise floor for lead/trail
+                base_fl = random.uniform(-12.5, -6.5)
+                tilt_fl = random.uniform(-2.0, 0.5)
+                room_prof = base_fl + tilt_fl * freq_axis
+                if lp > 0:
+                    x[i, :lp, :] = (
+                        room_prof.unsqueeze(0) + 0.6 * torch.randn((lp, f), dtype=feats.dtype, device=device)
+                    ).clamp(min=_FBANK_PAD_VAL)
+                if tp > 0:
+                    x[i, lp + ti : tot_i, :] = (
+                        room_prof.unsqueeze(0) + 0.6 * torch.randn((tp, f), dtype=feats.dtype, device=device)
+                    ).clamp(min=_FBANK_PAD_VAL)
+        x[i, lp : lp + ti, :] = seg
+        lens[i] = tot_i
+
+        # 4. Exact power-domain additive colored background noise (`log(exp(S) + exp(N))`)
+        if is_speech and tot_i >= 16 and random.random() < 0.65:
+            sig_level = float(seg.mean().item())
+            # SNR ~ 6..28 dB in log-power space (10 dB = ln(10) ≈ 2.303)
+            snr_ln = random.uniform(1.4, 6.5)
+            noise_base = max(_FBANK_PAD_VAL, sig_level - snr_ln)
+            noise_tilt = random.uniform(-2.2, 1.0)
+            noise_mel = (
+                noise_base
+                + noise_tilt * freq_axis.unsqueeze(0)
+                + 0.7 * torch.randn((tot_i, f), dtype=feats.dtype, device=device)
+            ).clamp(min=_FBANK_PAD_VAL)
+            x[i, :tot_i, :] = torch.logaddexp(x[i, :tot_i, :], noise_mel)
+
+        # 5. Kaldi-safe SpecAugment (filled with utterance mean, NEVER 0.0)
+        if tot_i < 8:
             continue
-        fill_val = float(x[i, :ti, :].mean().item())
+        fill_val = float(x[i, :tot_i, :].mean().item())
         for _ in range(freq_masks):
             fw = random.randint(0, min(14, f // 4))
             f0 = random.randint(0, max(0, f - fw))
-            x[i, :ti, f0 : f0 + fw] = fill_val
+            x[i, :tot_i, f0 : f0 + fw] = fill_val
         for _ in range(time_masks):
-            tw = random.randint(0, min(25, max(1, ti // 6)))
-            t0 = random.randint(0, max(0, ti - tw))
+            tw = random.randint(0, min(25, max(1, tot_i // 6)))
+            t0 = random.randint(0, max(0, tot_i - tw))
             x[i, t0 : t0 + tw, :] = fill_val
-    return x
+
+    return x, lens
 
 
 def collate_batch(
@@ -586,11 +693,20 @@ def _forward_joint_batch(
     target_lens: torch.Tensor,
     ctc_weight: float,
     fastemit_lambda: float,
-    prune_range: int = 10,
+    prune_range: int = 16,
 ) -> Tuple[torch.Tensor, Dict[str, float], torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     enc_out, enc_lens = model.forward_encoder(feats, feat_lens)
     b, t_max, _ = enc_out.shape
     u_max = targets.shape[1]
+
+    # Compute CTC logits first so CTC non-blank posteriors guide TDT pruning across silence/pauses!
+    ctc_logits: Optional[torch.Tensor] = None
+    loss_ctc: Optional[torch.Tensor] = None
+    if model.ctc_head is not None and ctc_weight > 0.0:
+        with torch.amp.autocast(device_type=enc_out.device.type, enabled=False):
+            ctc_logits = model.ctc_head(enc_out.float())
+            loss_ctc = compute_ctc_loss(ctc_logits, enc_lens, targets, target_lens, blank_id=0)
+
     # Prepend blank_id=0 to targets for decoder input y_in of shape (B, U+1)
     bos = torch.zeros((b, 1), dtype=torch.long, device=targets.device)
     y_in = torch.cat([bos, targets], dim=1)  # (B, U+1)
@@ -599,9 +715,9 @@ def _forward_joint_batch(
     enc_p = model.joiner.encoder_proj(enc_out)  # (B, T, J)
     dec_p = model.joiner.decoder_proj(dec_out)  # (B, U+1, J)
 
-    # Pruned diagonal window (S <= prune_range, e.g. 10) cuts Joiner VRAM by ~30x!
+    # CTC-guided pruning window (S <= 16) tracks leading/trailing silence & speech pauses cleanly!
     s_eff = min(prune_range, u_max + 1)
-    offsets = compute_pruned_offsets(enc_lens, target_lens, t_max, u_max, s_eff)  # (B, T)
+    offsets = compute_ctc_guided_offsets(ctc_logits, enc_lens, target_lens, t_max, u_max, s_eff, blank_id=0)
     u_idx = offsets.unsqueeze(-1) + torch.arange(s_eff, device=targets.device).view(1, 1, s_eff)  # (B, T, S)
     u_idx_c = u_idx.clamp(min=0, max=u_max)
     j_dim = dec_p.shape[-1]
@@ -622,11 +738,7 @@ def _forward_joint_batch(
     loss = loss_tdt
     metrics = {"loss_tdt": float(loss_tdt.detach().item())}
 
-    ctc_logits: Optional[torch.Tensor] = None
-    if model.ctc_head is not None and ctc_weight > 0.0:
-        with torch.amp.autocast(device_type=enc_out.device.type, enabled=False):
-            ctc_logits = model.ctc_head(enc_out.float())
-            loss_ctc = compute_ctc_loss(ctc_logits, enc_lens, targets, target_lens, blank_id=0)
+    if loss_ctc is not None:
         loss = loss + ctc_weight * loss_ctc
         metrics["loss_ctc"] = float(loss_ctc.detach().item())
 
@@ -795,9 +907,9 @@ def run_stage(
             batch = [sorted_pool[rng.randrange(lo, hi)] for _ in range(batch_size)]
         feats, feat_lens, targets, target_lens = collate_batch(batch, tokenizer, device)
         if spec_aug:
-            feats_in = apply_spec_augment(feats, feat_lens=feat_lens)
+            feats_in, feat_lens_in = apply_spec_augment(feats, feat_lens=feat_lens, target_lens=target_lens)
         else:
-            feats_in = feats
+            feats_in, feat_lens_in = feats, feat_lens
 
         optimizer.zero_grad(set_to_none=True)
         # CTC-first warmup: emphasize acoustic encoder alignment in early steps so decoder cannot memorize!
@@ -806,7 +918,7 @@ def run_stage(
             loss, m_dict, s_enc, enc_lens, s_ctc = _forward_joint_batch(
                 model,
                 feats_in,
-                feat_lens,
+                feat_lens_in,
                 targets,
                 target_lens,
                 ctc_weight=ctc_w_eff,
@@ -814,7 +926,7 @@ def run_stage(
             )
             if teacher is not None:
                 with torch.no_grad():
-                    t_enc, _ = teacher.forward_encoder(feats, feat_lens, chunk_size=-1)
+                    t_enc, _ = teacher.forward_encoder(feats_in, feat_lens_in, chunk_size=-1)
                     t_ctc = teacher.ctc_head(t_enc) if teacher.ctc_head is not None else None
                 loss_kd = compute_kd_loss(
                     s_enc,
@@ -1025,6 +1137,21 @@ def run_smoke_test() -> None:
     teacher.eval()
     for p in teacher.parameters():
         p.requires_grad_(False)
+
+    # 1b. Bit-exact train/inference StatelessDecoder context padding parity check (u=0..7)
+    with torch.no_grad():
+        seq_ids = [0, 5, 17, 42, 99, 12, 88, 3]
+        full_dec = teacher.decoder(torch.tensor([seq_ids], dtype=torch.long, device=device), need_pad=True)
+        hist = [0] * teacher_cfg.context_size
+        for u_idx, tok_id in enumerate(seq_ids):
+            if u_idx > 0:
+                hist.append(tok_id)
+            step_dec = teacher.decoder(
+                torch.tensor([hist[-teacher_cfg.context_size :]], dtype=torch.long, device=device),
+                need_pad=False,
+            )
+            max_diff = float((full_dec[0, u_idx] - step_dec[0, 0]).abs().max().item())
+            assert max_diff < 1e-5, f"Decoder train/eval mismatch at u={u_idx}: max_diff={max_diff}"
 
     test_cases = [
         ("nano_tzf7", "TZF7", (16, 64, 128), False, "int4_g64_int8"),
