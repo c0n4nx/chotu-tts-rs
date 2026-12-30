@@ -28,8 +28,6 @@ os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
 import numpy as np
 import torch
 import torch.nn.functional as F
-from huggingface_hub import hf_hub_download
-from safetensors.torch import load_file
 
 _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
@@ -133,6 +131,9 @@ def encode_int_quant(w: torch.Tensor, bits: int, group: int) -> Tuple[bytes, byt
 
 
 def prune_and_export(out_path: Path, scheme: str = "rvq3b", write_gzip: bool = True) -> Dict[str, float]:
+    from huggingface_hub import hf_hub_download  # type: ignore
+    from safetensors.torch import load_file  # type: ignore
+
     t0 = time.time()
     repo = "TelegramMessenger/TinyASR"
     rc_full = json.loads(Path(hf_hub_download(repo, "checkpoints/float32/zh/runtime_config.json")).read_text())
