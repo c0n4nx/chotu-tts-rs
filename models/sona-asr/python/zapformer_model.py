@@ -869,6 +869,7 @@ class StatelessDecoder(nn.Module):
         blank_id: int = 0,
         context_size: int = 6,
         dec_conv2_k: int = 4,
+        dropout: float = 0.0,
     ) -> None:
         super().__init__()
         assert decoder_dim % 4 == 0, f"decoder_dim must be divisible by 4, got {decoder_dim}"
@@ -877,6 +878,7 @@ class StatelessDecoder(nn.Module):
         self.blank_id = blank_id
         self.context_size = context_size
         self.dec_conv2_k = dec_conv2_k
+        self.dropout = nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity()
         k1 = context_size - dec_conv2_k + 1 if dec_conv2_k > 1 else context_size
         assert k1 >= 1, (context_size, dec_conv2_k)
         self.k1 = k1
@@ -924,7 +926,7 @@ class StatelessDecoder(nn.Module):
                 emb = h1_aligned + self.conv2_gate.g * self.conv2_out(v * F.silu(g))
             else:
                 emb = h1.permute(0, 2, 1)
-        return emb
+        return self.dropout(emb)
 
 
 class TDTJoiner(nn.Module):
@@ -1002,6 +1004,7 @@ class ZapformerAsrModel(nn.Module):
             blank_id=0,
             context_size=cfg.context_size,
             dec_conv2_k=cfg.dec_conv2_k,
+            dropout=0.25 if not cfg.tied_output_embed else 0.10,
         )
         self.joiner = TDTJoiner(
             encoder_dim=cfg.enc_out_dim,

@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sona-ASR — 3.6 MiB Pure-Rust WASM SIMD Bilingual ASR</title>
+  <style>
+    :root {
+      --bg: #0c0e14;
+      --panel: #141824;
+      --border: #252c3f;
+      --text: #e8ecf5;
+      --muted: #8b95ad;
+      --accent: #4f8cff;
+      --accent-2: #2dd4bf;
+      --danger: #f87171;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      padding: 24px 32px;
+    }
+    .shell { width: 100%; display: flex; flex-direction: column; gap: 20px; }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; border-bottom: 1px solid var(--border); padding-bottom: 16px;
+    }
+    .brand h1 { margin: 0; font-size: 22px; letter-spacing: -0.02em; }
+    .brand p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; }
+    .badge {
+      padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 500;
+      background: #1b2234; border: 1px solid var(--border); color: var(--muted);
+    }
+    .badge.ok { color: var(--accent-2); border-color: rgba(45, 212, 191, 0.35); }
+    .grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 18px; width: 100%;
+    }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+      padding: 18px 20px; display: flex; flex-direction: column; gap: 14px;
+    }
+    .card h2 { margin: 0; font-size: 15px; font-weight: 600; color: var(--text); }
+    .row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    button, label.btn {
+      appearance: none; border: 1px solid var(--border); background: #1c2336; color: var(--text);
+      padding: 9px 15px; border-radius: 10px; font-size: 13px; font-weight: 500; cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    button:hover, label.btn:hover { background: #242d46; border-color: #3a4668; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    button.primary:hover { background: #3b7cf5; }
+    button.recording { background: var(--danger); border-color: var(--danger); color: #fff; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    select {
+      background: #101420; color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 7px 10px; font-size: 13px;
+    }
+    .check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+    .drop {
+      border: 1.5px dashed var(--border); border-radius: 12px; padding: 20px; text-align: center;
+      color: var(--muted); font-size: 13px; transition: border-color 0.15s, background 0.15s;
+    }
+    .drop.over { border-color: var(--accent); background: rgba(79, 140, 255, 0.08); color: var(--text); }
+    .output {
+      min-height: 150px; background: #0b0d13; border: 1px solid var(--border); border-radius: 12px;
+      padding: 16px; font-size: 18px; line-height: 1.65; white-space: pre-wrap; word-break: break-word;
+    }
+    .stats { display: flex; flex-wrap: wrap; gap: 16px; font-size: 12px; color: var(--muted); }
+    .stats strong { color: var(--text); font-weight: 600; }
+    .status { font-size: 13px; color: var(--muted); }
+    a { color: var(--accent); text-decoration: none; }
+    input[type="file"] { display: none; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header>
+      <div class="brand">
+        <h1>Sona-ASR · 浏览器端纯 Rust WASM 中英双语语音识别</h1>
+        <p>Zero-backend · 68.8 KB gzipped WASM SIMD128 · TZF7 (INT4) &amp; TZF8 (3-bit 4D-RVQ, 3.63 MiB) · <a href="./index.html">切换 Chotu-TTS</a></p>
+      </div>
+      <div class="badges">
+        <span class="badge" id="badge-simd">WASM SIMD: checking…</span>
+        <span class="badge" id="badge-model">Model: not loaded</span>
+      </div>
+    </header>
+
+    <div class="grid">
+      <section class="card">
+        <h2>1. 模型加载（.tzf / .tzf.gz）</h2>
+        <div class="row">
+          <button class="primary" id="btn-load-default">加载默认模型（sona_micro_rvq_4m.tzf）</button>
+          <label class="btn" for="file-model">选择本地 .tzf / .tzf.gz</label>
+          <input id="file-model" type="file" accept=".tzf,.gz" />
+        </div>
+        <div class="row">
+          <label class="check">Beam:
+            <select id="sel-beam">
+              <option value="1" selected>1 (Greedy · 最快)</option>
+              <option value="4">4 (Beam Search)</option>
+            </select>
+          </label>
+          <label class="check">
+            <input type="checkbox" id="chk-agc" checked />
+            自动增益 AGC（增强小声麦克风）
+          </label>
+        </div>
+        <div class="status" id="model-status">正在初始化 WASM SIMD128 引擎…</div>
+      </section>
+
+      <section class="card">
+        <h2>2. 麦克风录音或拖入音频</h2>
+        <div class="row">
+          <button class="primary" id="btn-mic" disabled>开始麦克风录音</button>
+          <label class="btn" for="file-audio">选择音频文件 (WAV/MP3/M4A)</label>
+          <input id="file-audio" type="file" accept="audio/*" />
+        </div>
+        <div class="drop" id="drop-zone">将任意音频文件（或 .tzf / .tzf.gz 权重）拖放到此处</div>
+        <audio id="player" controls style="width: 100%; display: none;"></audio>
+      </section>
+    </div>
+
+    <section class="card">
+      <h2>3. 识别结果</h2>
+      <div class="output" id="output">等待加载模型并输入语音…</div>
+      <div class="stats" id="stats">
+        <span>音频时长：<strong id="st-dur">-</strong></span>
+        <span>推理耗时：<strong id="st-ms">-</strong></span>
+        <span>实时倍率：<strong id="st-xrt">-</strong></span>
+        <span>Token 数：<strong id="st-toks">-</strong></span>
+      </div>
+    </section>
+  </div>
+
+  <script type="module">
+    import initWasm, { WasmSonaAsrEngine } from "./vendor/sona_asr_core.js";
+
+    const $ = (id) => document.getElementById(id);
+    let engine = null;
+    let wasmReady = false;
+    let mediaStream = null;
+    let audioCtx = null;
+    let scriptNode = null;
+    let recChunks = [];
+    let recSampleRate = 16000;
+
+    function resampleTo16k(pcm, inSr) {
+      if (Math.round(inSr) === 16000) return pcm;
+      const ratio = inSr / 16000;
+      const outLen = Math.max(1, Math.round(pcm.length / ratio));
+      const out = new Float32Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const pos = i * ratio;
+        const i0 = Math.min(pcm.length - 1, Math.floor(pos));
+        const i1 = Math.min(pcm.length - 1, i0 + 1);
+        const f = pos - i0;
+        out[i] = pcm[i0] * (1 - f) + pcm[i1] * f;
+      }
+      return out;
+    }
+
+    async function maybeGunzip(buf) {
+      const u8 = new Uint8Array(buf);
+      if (u8.length >= 2 && u8[0] === 0x1f && u8[1] === 0x8b) {
+        const ds = new DecompressionStream("gzip");
+        const stream = new Blob([u8]).stream().pipeThrough(ds);
+        return new Uint8Array(await new Response(stream).arrayBuffer());
+      }
+      return u8;
+    }
+
+    async function loadModelBytes(rawBuf, label) {
+      $("model-status").textContent = `正在解压并加载 ${label}…`;
+      const t0 = performance.now();
+      const bytes = await maybeGunzip(rawBuf);
+      if (engine) { engine.free(); engine = null; }
+      engine = new WasmSonaAsrEngine(bytes);
+      const info = JSON.parse(engine.modelInfoJson());
+      const ms = (performance.now() - t0).toFixed(1);
+      const mib = (bytes.length / (1024 * 1024)).toFixed(2);
+      $("badge-model").textContent = `${info.version} · ${mib} MiB · vocab ${info.vocabSize}`;
+      $("badge-model").classList.add("ok");
+      $("model-status").textContent = `模型已就绪（${label}，加载耗时 ${ms} ms，tied=${info.tiedOutputEmbed}）`;
+      $("btn-mic").disabled = false;
+      $("output").textContent = "模型已加载，请点击“开始麦克风录音”或拖入音频文件。";
+    }
+
+    async function loadDefaultModel() {
+      const candidates = ["./models/sona_micro_rvq_4m.tzf", "./models/sona_micro_rvq_4m.tzf.gz"];
+      for (const url of candidates) {
+        try {
+          const res = await fetch(url);
+          if (res.ok) {
+            await loadModelBytes(await res.arrayBuffer(), url);
+            return;
+          }
+        } catch (_) {}
+      }
+      $("model-status").textContent = "未找到默认模型 ./models/sona_micro_rvq_4m.tzf，请点击“选择本地 .tzf / .tzf.gz”拖入权重。";
+    }
+
+    function runTranscribe(pcm16k) {
+      if (!engine) { $("output").textContent = "请先加载模型。"; return; }
+      const beam = parseInt($("sel-beam").value, 10) || 1;
+      const agc = $("chk-agc").checked;
+      const t0 = performance.now();
+      const json = engine.transcribeJsonWithGain
+        ? engine.transcribeJsonWithGain(pcm16k, 0, beam, agc)
+        : engine.transcribeJson(pcm16k, 0, beam);
+      const ms = performance.now() - t0;
+      const res = JSON.parse(json);
+      const dur = pcm16k.length / 16000;
+      const xrt = ms > 0 ? (dur * 1000) / ms : 0;
+      $("output").textContent = res.text || "（静音 / 无识别文本）";
+      $("st-dur").textContent = `${dur.toFixed(2)} s`;
+      $("st-ms").textContent = `${ms.toFixed(1)} ms`;
+      $("st-xrt").textContent = `${xrt.toFixed(1)}× RT`;
+      $("st-toks").textContent = `${(res.tokens || []).length}`;
+    }
+
+    async function decodeAudioFile(file) {
+      const url = URL.createObjectURL(file);
+      const player = $("player");
+      player.src = url;
+      player.style.display = "block";
+      const arr = await file.arrayBuffer();
+      const ctx = new AudioContext();
+      const decoded = await ctx.decodeAudioData(arr);
+      const mono = new Float32Array(decoded.length);
+      for (let c = 0; c < decoded.numberOfChannels; c++) {
+        const ch = decoded.getChannelData(c);
+        for (let i = 0; i < mono.length; i++) mono[i] += ch[i] / decoded.numberOfChannels;
+      }
+      const pcm16k = resampleTo16k(mono, decoded.sampleRate);
+      await ctx.close();
+      runTranscribe(pcm16k);
+    }
+
+    async function toggleMic() {
+      const btn = $("btn-mic");
+      if (mediaStream) {
+        btn.classList.remove("recording");
+        btn.textContent = "开始麦克风录音";
+        scriptNode?.disconnect();
+        mediaStream.getTracks().forEach((t) => t.stop());
+        mediaStream = null;
+        await audioCtx?.close();
+        audioCtx = null;
+        const total = recChunks.reduce((a, b) => a + b.length, 0);
+        const merged = new Float32Array(total);
+        let off = 0;
+        for (const c of recChunks) { merged.set(c, off); off += c.length; }
+        runTranscribe(resampleTo16k(merged, recSampleRate));
+        return;
+      }
+      recChunks = [];
+      mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      audioCtx = new AudioContext();
+      recSampleRate = audioCtx.sampleRate;
+      const src = audioCtx.createMediaStreamSource(mediaStream);
+      scriptNode = audioCtx.createScriptProcessor(4096, 1, 1);
+      scriptNode.onaudioprocess = (e) => {
+        recChunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+      };
+      src.connect(scriptNode);
+      scriptNode.connect(audioCtx.destination);
+      btn.classList.add("recording");
+      btn.textContent = "停止录音并识别";
+      $("output").textContent = "正在录音… 说完后点击“停止录音并识别”。";
+    }
+
+    $("btn-load-default").addEventListener("click", loadDefaultModel);
+    $("btn-mic").addEventListener("click", toggleMic);
+    $("file-model").addEventListener("change", async (e) => {
+      const f = e.target.files?.[0];
+      if (f) await loadModelBytes(await f.arrayBuffer(), f.name);
+    });
+    $("file-audio").addEventListener("change", async (e) => {
+      const f = e.target.files?.[0];
+      if (f) await decodeAudioFile(f);
+    });
+    const dz = $("drop-zone");
+    dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("over"); });
+    dz.addEventListener("dragleave", () => dz.classList.remove("over"));
+    dz.addEventListener("drop", async (e) => {
+      e.preventDefault(); dz.classList.remove("over");
+      const f = e.dataTransfer?.files?.[0];
+      if (!f) return;
+      if (f.name.endsWith(".tzf") || f.name.endsWith(".tzf.gz")) {
+        await loadModelBytes(await f.arrayBuffer(), f.name);
+      } else {
+        await decodeAudioFile(f);
+      }
+    });
+
+    (async () => {
+      await initWasm({ module_or_path: "./vendor/sona_asr_core_bg.wasm" });
+      wasmReady = true;
+      const simd = WasmSonaAsrEngine.isSimdEnabled();
+      $("badge-simd").textContent = `WASM SIMD128: ${simd ? "ON" : "OFF"}`;
+      if (simd) $("badge-simd").classList.add("ok");
+      await loadDefaultModel();
+    })();
+  </script>
+</body>
+</html>

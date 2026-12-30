@@ -235,9 +235,10 @@ def load_hf_bilingual_corpora(
     # (slice_name, repo_id, revision, tr_prefix, ev_prefix, text_cols, max_shards_tr, lowercase_if_allcaps)
     sources = [
         ("zh", "google/fleurs", "refs/convert/parquet", "cmn_hans_cn/train/", "cmn_hans_cn/validation/", ("raw_transcription", "transcription"), 4, False),
-        ("zh", "carlot/AIShell", "main", "data/train-", "data/validation-", ("transcription", "text"), 20, False),
+        ("zh", "carlot/AIShell", "main", "data/train-", "data/validation-", ("transcription", "text"), 35, False),
         ("en", "google/fleurs", "refs/convert/parquet", "en_us/train/", "en_us/validation/", ("raw_transcription", "transcription"), 4, False),
         ("en", "openslr/librispeech_asr", "main", "clean/train.100/", "clean/validation/", ("text",), 16, True),
+        ("en", "openslr/librispeech_asr", "main", "clean/train.360/", "clean/validation/", ("text",), 24, True),
         ("code_switch", "CAiRE/ASCEND", "refs/convert/parquet", "main/train/", "main/validation/", ("transcription", "text"), 6, False),
     ]
 
@@ -723,8 +724,24 @@ def run_stage(
             extra_params = list(enc_adapter.parameters())
 
     trainable = [p for p in model.parameters() if p.requires_grad] + extra_params
-    optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=weight_decay, betas=(0.9, 0.98))
+    # Prevent untied decoder LM head (Nano-8M) from outrunning acoustic encoder (exposure bias):
+    # damp decoder/joiner_dec LR by 0.4x when output embedding is untied, and use CTC-first warmup!
+    if not model.cfg.tied_output_embed:
+        dec_params = [
+            p for n, p in model.named_parameters()
+            if p.requires_grad and (n.startswith("decoder.") or n.startswith("joiner.decoder_proj."))
+        ]
+        dec_ids = {id(p) for p in dec_params}
+        enc_params = [p for p in model.parameters() if p.requires_grad and id(p) not in dec_ids] + extra_params
+        param_groups = [
+            {"params": enc_params, "lr": lr},
+            {"params": dec_params, "lr": lr * 0.4},
+        ]
+    else:
+        param_groups = [{"params": trainable, "lr": lr}]
+    optimizer = torch.optim.AdamW(param_groups, lr=lr, weight_decay=weight_decay, betas=(0.9, 0.98))
     warmup = max(1, min(steps // 10, 1500))
+    ctc_warmup = min(steps // 5, 3000) if phase == "stage1_base" else 0
 
     def _lr_mult(step: int) -> float:
         if step < warmup:
@@ -783,6 +800,8 @@ def run_stage(
             feats_in = feats
 
         optimizer.zero_grad(set_to_none=True)
+        # CTC-first warmup: emphasize acoustic encoder alignment in early steps so decoder cannot memorize!
+        ctc_w_eff = max(ctc_weight, 1.0) if (ctc_warmup > 0 and step <= ctc_warmup) else ctc_weight
         with torch.amp.autocast(device.type, enabled=use_amp, dtype=amp_dtype):
             loss, m_dict, s_enc, enc_lens, s_ctc = _forward_joint_batch(
                 model,
@@ -790,7 +809,7 @@ def run_stage(
                 feat_lens,
                 targets,
                 target_lens,
-                ctc_weight=ctc_weight,
+                ctc_weight=ctc_w_eff,
                 fastemit_lambda=fastemit_lambda,
             )
             if teacher is not None:

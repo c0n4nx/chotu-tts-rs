@@ -1,4 +1,4 @@
-.PHONY: check check-chotu check-sona test clippy fmt build-wasm build-asr-wasm build-web build-asr-web check-asr-parity pack-lexicon fetch-weights demo publish-crate
+.PHONY: check check-chotu check-sona test clippy fmt build-wasm build-asr-wasm build-web build-asr-web check-asr-parity pack-lexicon fetch-weights fetch-sona-weights demo demo-sona publish-crate
 
 WASM_BINDGEN ?= wasm-bindgen
 WASM_OUT_DIR := models/chotu-tts/web/wasm
@@ -37,7 +37,7 @@ build-wasm:
 build-asr-wasm:
 	RUSTFLAGS="-C target-feature=+simd128 -C panic=abort -C opt-level=s" \
 		cargo build --release --target wasm32-unknown-unknown -p sona-asr-core --features wasm
-	mkdir -p $(ASR_WASM_OUT_DIR)
+	mkdir -p $(ASR_WASM_OUT_DIR) demo/vendor
 	$(WASM_BINDGEN) $(ASR_WASM_TARGET) --out-dir $(ASR_WASM_OUT_DIR) --target web --no-typescript
 	@if command -v wasm-opt >/dev/null 2>&1; then \
 		wasm-opt -Os --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
@@ -45,6 +45,7 @@ build-asr-wasm:
 			$(ASR_WASM_OUT_DIR)/sona_asr_core_bg.wasm -o $(ASR_WASM_OUT_DIR)/sona_asr_core_bg.opt.wasm && \
 		mv $(ASR_WASM_OUT_DIR)/sona_asr_core_bg.opt.wasm $(ASR_WASM_OUT_DIR)/sona_asr_core_bg.wasm; \
 	fi
+	cp $(ASR_WASM_OUT_DIR)/sona_asr_core.js $(ASR_WASM_OUT_DIR)/sona_asr_core_bg.wasm demo/vendor/
 	ls -lh $(ASR_WASM_OUT_DIR)/sona_asr_core_bg.wasm $(ASR_WASM_OUT_DIR)/sona_asr_core.js
 
 build-web:
@@ -85,6 +86,10 @@ fetch-weights:
 
 demo: build-wasm fetch-weights
 	@echo "Serving demo at http://127.0.0.1:8787"
+	python3 -m http.server 8787 --directory demo
+
+demo-sona: build-asr-wasm
+	@echo "Serving Sona-ASR browser demo at http://127.0.0.1:8787/sona.html"
 	python3 -m http.server 8787 --directory demo
 
 check: fmt clippy build-web build-asr-web test

@@ -58,6 +58,9 @@ pub struct AsrDecodeOptions {
     pub language: usize,
     /// Beam width (`1` = greedy, `> 1` = TDT/RNN-T beam search; default `1`).
     pub beam_size: usize,
+    /// Automatically normalize quiet speech (`5e-4 < rms < 0.03`) to `0.06` RMS while leaving
+    /// silence (`rms <= 5e-4`) and normal speech (`rms >= 0.03`) untouched (default `true`).
+    pub auto_gain: bool,
     /// Optional causal chunk size override (in 50 Hz frames); `None` runs full context in
     /// `transcribe()` and uses the model's configured chunk size in `create_stream()`.
     pub streaming_chunk_size: Option<usize>,
@@ -70,10 +73,39 @@ impl Default for AsrDecodeOptions {
         Self {
             language: 0,
             beam_size: 1,
+            auto_gain: true,
             streaming_chunk_size: None,
             streaming_left_frames: None,
         }
     }
+}
+
+/// Applies safe RMS auto-gain to quiet speech (`5e-4 < rms < 0.03`) so low-level microphones
+/// (`-48 dBFS`) do not clip to Kaldi's `f32::EPSILON` log-mel floor. Silence and normal-level
+/// speech (`rms >= 0.03`) return `None` (zero allocation, bit-exact passthrough).
+#[must_use]
+pub fn apply_auto_gain(pcm: &[f32]) -> Option<Vec<f32>> {
+    if pcm.is_empty() {
+        return None;
+    }
+    let mut sum_sq = 0.0f64;
+    let mut peak = 0.0f32;
+    for &s in pcm {
+        sum_sq += (s as f64) * (s as f64);
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+    }
+    let rms = (sum_sq / (pcm.len() as f64)).sqrt() as f32;
+    if rms <= 5.0e-4 || rms >= 0.03 || peak <= 1.0e-6 {
+        return None;
+    }
+    let gain = (0.06 / rms).min(0.95 / peak).min(40.0);
+    if gain <= 1.05 {
+        return None;
+    }
+    Some(pcm.iter().map(|&s| (s * gain).clamp(-1.0, 1.0)).collect())
 }
 
 /// Decoded token with piece string, encoder frame index, timestamp in seconds, and log-probability.
@@ -209,7 +241,13 @@ impl SonaAsrEngine {
         }
 
         let lang = opts.language.min(self.lang_embed.len().saturating_sub(1));
-        let feats = self.fbank.frames(pcm_16k, 0, nf);
+        let boosted = if opts.auto_gain {
+            apply_auto_gain(pcm_16k)
+        } else {
+            None
+        };
+        let pcm_in = boosted.as_deref().unwrap_or(pcm_16k);
+        let feats = self.fbank.frames(pcm_in, 0, nf);
         let chunk_size = opts.streaming_chunk_size.unwrap_or(0);
         let left_frames = opts
             .streaming_left_frames
@@ -639,7 +677,8 @@ mod wasm_api {
             out
         }
 
-        /// Transcribes a complete 16 kHz mono `Float32Array` PCM utterance and returns JSON.
+        /// Transcribes a complete 16 kHz mono `Float32Array` PCM utterance and returns JSON
+        /// (with safe AGC enabled by default for quiet microphones).
         #[wasm_bindgen(js_name = transcribeJson)]
         #[must_use]
         pub fn transcribe_json(
@@ -648,9 +687,23 @@ mod wasm_api {
             lang_idx: usize,
             beam_size: usize,
         ) -> String {
+            self.transcribe_json_with_gain(pcm_16k, lang_idx, beam_size, true)
+        }
+
+        /// Transcribes a complete 16 kHz mono `Float32Array` PCM utterance with explicit AGC toggle.
+        #[wasm_bindgen(js_name = transcribeJsonWithGain)]
+        #[must_use]
+        pub fn transcribe_json_with_gain(
+            &self,
+            pcm_16k: &[f32],
+            lang_idx: usize,
+            beam_size: usize,
+            auto_gain: bool,
+        ) -> String {
             let opts = AsrDecodeOptions {
                 language: lang_idx,
                 beam_size: beam_size.max(1),
+                auto_gain,
                 streaming_chunk_size: None,
                 streaming_left_frames: None,
             };
@@ -1338,5 +1391,26 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn apply_auto_gain_handles_silence_quiet_and_normal_speech() {
+        let sil = vec![0.0f32; 1600];
+        assert!(apply_auto_gain(&sil).is_none());
+
+        let noise_floor = vec![1e-4f32; 1600];
+        assert!(apply_auto_gain(&noise_floor).is_none());
+
+        let normal: Vec<f32> = (0..1600).map(|i| 0.1 * ((i as f32) * 0.1).sin()).collect();
+        assert!(apply_auto_gain(&normal).is_none());
+
+        let quiet: Vec<f32> = (0..1600)
+            .map(|i| 0.005 * ((i as f32) * 0.1).sin())
+            .collect();
+        let Some(boosted) = apply_auto_gain(&quiet) else {
+            panic!("quiet speech should be boosted");
+        };
+        let rms = (boosted.iter().map(|&v| v * v).sum::<f32>() / boosted.len() as f32).sqrt();
+        assert!((rms - 0.06).abs() < 0.005, "expected ~0.06 rms, got {rms}");
     }
 }

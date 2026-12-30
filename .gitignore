@@ -8,6 +8,7 @@ models/*/web/LICENSE
 models/*/web/NOTICE
 demo/vendor/*.wasm
 demo/vendor/chotu_tts_core*
+demo/vendor/sona_asr_core*
 demo/models/*.ctts
 demo/models/*.onnx
 demo/models/*.tzf

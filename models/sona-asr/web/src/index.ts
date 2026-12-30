@@ -128,6 +128,8 @@ export interface TranscribeOptions {
   language?: string | number;
   /** Beam width (`1` = greedy, `> 1` = beam search; default: `1`). */
   beamSize?: number;
+  /** Automatically normalize quiet speech (`-60..-30 dBFS`) to `0.06` RMS (default: `true`). */
+  autoGain?: boolean;
 }
 
 export interface StreamOptions {
@@ -140,6 +142,12 @@ export interface StreamOptions {
 interface WasmAsrEngineHandle {
   modelInfoJson(): string;
   transcribeJson(pcm16k: Float32Array, langIdx: number, beamSize: number): string;
+  transcribeJsonWithGain?(
+    pcm16k: Float32Array,
+    langIdx: number,
+    beamSize: number,
+    autoGain: boolean,
+  ): string;
   streamReset(langIdx: number): void;
   streamAcceptJson(pcm16k: Float32Array): string;
   streamFinishJson(): string;
@@ -283,7 +291,10 @@ export class SonaASR {
     const pcm16k = sr === ASR_SAMPLE_RATE ? pcm : resampleTo16k(pcm, sr);
     const langIdx = this.resolveLang(opts.language);
     const beamSize = Math.max(1, opts.beamSize ?? 1);
-    const json = this.engine.transcribeJson(pcm16k, langIdx, beamSize);
+    const autoGain = opts.autoGain ?? true;
+    const json = this.engine.transcribeJsonWithGain
+      ? this.engine.transcribeJsonWithGain(pcm16k, langIdx, beamSize, autoGain)
+      : this.engine.transcribeJson(pcm16k, langIdx, beamSize);
     return parseResultJson(json, performance.now() - t0);
   }
 
