@@ -234,11 +234,11 @@ def load_hf_bilingual_corpora(
 
     # (slice_name, repo_id, revision, tr_prefix, ev_prefix, text_cols, max_shards_tr, lowercase_if_allcaps)
     sources = [
-        ("zh", "google/fleurs", "refs/convert/parquet", "cmn_hans_cn/train/", "cmn_hans_cn/validation/", ("raw_transcription", "transcription"), 2, False),
-        ("zh", "carlot/AIShell", "main", "data/train-", "data/validation-", ("transcription", "text"), 4, False),
-        ("en", "google/fleurs", "refs/convert/parquet", "en_us/train/", "en_us/validation/", ("raw_transcription", "transcription"), 2, False),
-        ("en", "openslr/librispeech_asr", "main", "clean/train.100/", "clean/validation/", ("text",), 4, True),
-        ("code_switch", "CAiRE/ASCEND", "refs/convert/parquet", "main/train/", "main/validation/", ("transcription", "text"), 4, False),
+        ("zh", "google/fleurs", "refs/convert/parquet", "cmn_hans_cn/train/", "cmn_hans_cn/validation/", ("raw_transcription", "transcription"), 4, False),
+        ("zh", "carlot/AIShell", "main", "data/train-", "data/validation-", ("transcription", "text"), 20, False),
+        ("en", "google/fleurs", "refs/convert/parquet", "en_us/train/", "en_us/validation/", ("raw_transcription", "transcription"), 4, False),
+        ("en", "openslr/librispeech_asr", "main", "clean/train.100/", "clean/validation/", ("text",), 16, True),
+        ("code_switch", "CAiRE/ASCEND", "refs/convert/parquet", "main/train/", "main/validation/", ("transcription", "text"), 6, False),
     ]
 
     slice_counts_tr: Dict[str, int] = {}
@@ -289,8 +289,13 @@ def load_hf_bilingual_corpora(
 
                 texts_col = table[chosen_col].to_pylist()
                 audios_col = table["audio"].to_pylist()
+                need = limit - counts.get(slice_name, 0)
+                if need <= 0:
+                    break
+                # Pre-filter transcripts sequentially (deterministic & fast), then decode+Fbank in parallel
+                candidates: List[Tuple[int, str, str, Dict[str, Any]]] = []
                 for idx, (raw_val, audio_entry) in enumerate(zip(texts_col, audios_col)):
-                    if counts.get(slice_name, 0) >= limit:
+                    if len(candidates) >= need * 2:
                         break
                     raw_txt = str(raw_val or "").strip()
                     if norm_caps and raw_txt.isupper():
@@ -303,30 +308,52 @@ def load_hf_bilingual_corpora(
                         continue
                     if not isinstance(audio_entry, dict):
                         continue
+                    candidates.append((idx, norm_txt, h, audio_entry))
+
+                def _extract_one(item: Tuple[int, str, str, Dict[str, Any]]) -> Optional[Tuple[int, str, str, np.ndarray, np.ndarray]]:
+                    idx_i, norm_i, h_i, audio_i = item
                     try:
-                        pcm = _decode_audio_bytes(audio_entry)
+                        pcm_i = _decode_audio_bytes(audio_i)
                     except Exception:
-                        continue
-                    if len(pcm) < 3200 or len(pcm) > 16000 * 12:
-                        continue
-                    feats = fbank(pcm)
-                    if feats.shape[0] < 16 or not np.isfinite(feats).all():
-                        continue
-                    utt_id = f"{slice_name}_{pass_name}_{counts.get(slice_name, 0)}_{idx}"
-                    if wav_export_dir is not None:
-                        wav_p = wav_export_dir / "wavs" / f"{utt_id}.wav"
-                        sf.write(str(wav_p), pcm, 16000, subtype="PCM_16")
-                    target_list.append(
-                        Utterance(
-                            utt_id=utt_id,
-                            slice_name=slice_name,
-                            text=norm_txt,
-                            fbank=feats,
+                        return None
+                    if len(pcm_i) < 3200 or len(pcm_i) > 16000 * 12:
+                        return None
+                    rms_i = float(np.sqrt(np.mean(pcm_i * pcm_i)))
+                    if 1e-5 < rms_i < 0.03:
+                        # Deterministic per-utterance gain so parallel threads stay reproducible
+                        target_rms = 0.06 if pass_name == "eval" else (0.045 + 0.04 * ((idx_i * 2654435761) % 1000) / 1000.0)
+                        gain = min(target_rms / rms_i, 0.95 / max(1e-5, float(np.max(np.abs(pcm_i)))))
+                        pcm_i = (pcm_i * gain).astype(np.float32)
+                    feats_i = fbank(pcm_i)
+                    if feats_i.shape[0] < 16 or not np.isfinite(feats_i).all():
+                        return None
+                    return (idx_i, norm_i, h_i, pcm_i, feats_i)
+
+                from concurrent.futures import ThreadPoolExecutor
+
+                n_workers = min(8, max(1, os.cpu_count() or 4))
+                with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                    for res in pool.map(_extract_one, candidates):
+                        if counts.get(slice_name, 0) >= limit:
+                            break
+                        if res is None:
+                            continue
+                        idx, norm_txt, h, pcm, feats = res
+                        utt_id = f"{slice_name}_{pass_name}_{counts.get(slice_name, 0)}_{idx}"
+                        if wav_export_dir is not None:
+                            wav_p = wav_export_dir / "wavs" / f"{utt_id}.wav"
+                            sf.write(str(wav_p), pcm, 16000, subtype="PCM_16")
+                        target_list.append(
+                            Utterance(
+                                utt_id=utt_id,
+                                slice_name=slice_name,
+                                text=norm_txt,
+                                fbank=feats,
+                            )
                         )
-                    )
-                    if pass_name == "eval":
-                        eval_text_hashes.add(h)
-                    counts[slice_name] = counts.get(slice_name, 0) + 1
+                        if pass_name == "eval":
+                            eval_text_hashes.add(h)
+                        counts[slice_name] = counts.get(slice_name, 0) + 1
             emit_colt_metric({
                 "phase": "data",
                 "message": f"loaded {repo_id} ({pass_name})",
@@ -367,19 +394,26 @@ def load_hf_bilingual_corpora(
 # SpecAugment, Collation & Precision Helpers
 # ---------------------------------------------------------------------------
 
-def apply_spec_augment(feats: torch.Tensor, freq_masks: int = 2, time_masks: int = 2) -> torch.Tensor:
-    """Lightweight GPU-friendly SpecAugment on (B, T, F) log-mel features."""
+_FBANK_PAD_VAL = float(math.log(float(np.finfo(np.float32).eps)))
+
+
+def apply_spec_augment(feats: torch.Tensor, feat_lens: Optional[torch.Tensor] = None, freq_masks: int = 2, time_masks: int = 2) -> torch.Tensor:
+    """Kaldi-safe SpecAugment on (B, T, F) log-mel features (fills with per-utterance mean, NEVER 0.0!)."""
     x = feats.clone()
     b, t, f = x.shape
     for i in range(b):
+        ti = int(feat_lens[i].item()) if feat_lens is not None else t
+        if ti < 8:
+            continue
+        fill_val = float(x[i, :ti, :].mean().item())
         for _ in range(freq_masks):
-            fw = random.randint(0, min(12, f // 4))
+            fw = random.randint(0, min(14, f // 4))
             f0 = random.randint(0, max(0, f - fw))
-            x[i, :, f0 : f0 + fw] = 0.0
+            x[i, :ti, f0 : f0 + fw] = fill_val
         for _ in range(time_masks):
-            tw = random.randint(0, min(20, max(1, t // 6)))
-            t0 = random.randint(0, max(0, t - tw))
-            x[i, t0 : t0 + tw, :] = 0.0
+            tw = random.randint(0, min(25, max(1, ti // 6)))
+            t0 = random.randint(0, max(0, ti - tw))
+            x[i, t0 : t0 + tw, :] = fill_val
     return x
 
 
@@ -389,7 +423,8 @@ def collate_batch(
     device: torch.device,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     max_t = max(u.fbank.shape[0] for u in batch)
-    feats = torch.zeros((len(batch), max_t, 80), dtype=torch.float32)
+    # Pad with true Kaldi silence floor (~-15.94), NEVER 0.0 (+5 sigma loud blast!)
+    feats = torch.full((len(batch), max_t, 80), _FBANK_PAD_VAL, dtype=torch.float32)
     feat_lens = torch.zeros(len(batch), dtype=torch.long)
     tok_lists: List[List[int]] = []
     for i, u in enumerate(batch):
@@ -667,6 +702,9 @@ def run_stage(
     spec_aug: bool = True,
     log_every: int = 20,
     save_every: int = 500,
+    ema_decay: float = 0.0,
+    eval_pool: Optional[Sequence[Utterance]] = None,
+    eval_every: int = 0,
 ) -> bool:
     """Run one training stage (`base`, `kd`, or `qat`). Returns False if cooperatively preempted."""
     use_amp, amp_dtype, use_scaler = select_amp_config(device)
@@ -684,7 +722,7 @@ def run_stage(
 
     trainable = [p for p in model.parameters() if p.requires_grad] + extra_params
     optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=weight_decay, betas=(0.9, 0.98))
-    warmup = max(1, min(steps // 10, 500))
+    warmup = max(1, min(steps // 10, 1500))
 
     def _lr_mult(step: int) -> float:
         if step < warmup:
@@ -693,6 +731,25 @@ def run_stage(
         return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_mult)
+    # GPU EMA shadow weights for stable ASR Transducer & QAT convergence
+    ema_shadow: Optional[List[torch.Tensor]] = None
+    if ema_decay > 0.0:
+        ema_shadow = [p.detach().clone() for p in model.parameters() if p.requires_grad]
+
+    # Length-bucketed index pool (eliminates ~60% padding waste on large batches!)
+    sorted_pool = sorted(train_pool, key=lambda u: u.fbank.shape[0])
+    n_pool = len(sorted_pool)
+    bucket_window = max(batch_size * 4, min(n_pool, batch_size * 16))
+
+    # Build a small fixed mid-run validation subset for live CER/WER tracking
+    mini_eval: List[Utterance] = []
+    if eval_pool and eval_every > 0:
+        by_sl: Dict[str, List[Utterance]] = {}
+        for u in eval_pool:
+            by_sl.setdefault(u.slice_name, []).append(u)
+        for sl, cap in [("zh", 20), ("en", 20), ("code_switch", 10), ("silence", 10)]:
+            mini_eval.extend(by_sl.get(sl, [])[:cap])
+
     model.train()
     t0 = time.time()
     rng = random.Random(100 + hash(phase) % 1000)
@@ -710,10 +767,16 @@ def run_stage(
             emit_colt_metric({"phase": phase, "step": step, "total_steps": steps, "message": "preempted_saved", "resumable_ready": True})
             return False
 
-        batch = [train_pool[rng.randrange(len(train_pool))] for _ in range(batch_size)]
+        # Length-bucketed sampling: pick a random anchor and sample within a nearby length window
+        if n_pool <= batch_size:
+            batch = [sorted_pool[rng.randrange(n_pool)] for _ in range(batch_size)]
+        else:
+            lo = rng.randrange(0, max(1, n_pool - bucket_window + 1))
+            hi = min(n_pool, lo + bucket_window)
+            batch = [sorted_pool[rng.randrange(lo, hi)] for _ in range(batch_size)]
         feats, feat_lens, targets, target_lens = collate_batch(batch, tokenizer, device)
         if spec_aug:
-            feats_in = apply_spec_augment(feats)
+            feats_in = apply_spec_augment(feats, feat_lens=feat_lens)
         else:
             feats_in = feats
 
@@ -774,6 +837,12 @@ def run_stage(
             optimizer.step()
         scheduler.step()
 
+        if ema_shadow is not None:
+            d_eff = min(ema_decay, (1.0 + step) / (10.0 + step))
+            with torch.no_grad():
+                for s_p, p in zip(ema_shadow, (p for p in model.parameters() if p.requires_grad)):
+                    s_p.mul_(d_eff).add_(p.detach(), alpha=1.0 - d_eff)
+
         if step == 1 or step % log_every == 0 or step == steps:
             elapsed = max(1e-3, time.time() - t0)
             rate = step / elapsed
@@ -790,6 +859,41 @@ def run_stage(
                 }
             )
 
+        if mini_eval and eval_every > 0 and step % eval_every == 0 and step < steps:
+            model.eval()
+            zh_e = zh_l = en_e = en_l = sil_h = sil_n = 0
+            with torch.no_grad():
+                for u in mini_eval:
+                    fx = torch.from_numpy(u.fbank).unsqueeze(0).to(device)
+                    fl = torch.tensor([u.fbank.shape[0]], dtype=torch.long, device=device)
+                    eo, el = model.forward_encoder(fx, fl)
+                    hyp = tokenizer.decode(model.greedy_decode_tdt(eo, el)[0])
+                    if u.slice_name == "silence":
+                        sil_n += 1
+                        if hyp.strip():
+                            sil_h += 1
+                    elif u.slice_name == "zh":
+                        r = _tokenize_eval_units(u.text, "char", strip_punct=True)
+                        h = _tokenize_eval_units(hyp, "char", strip_punct=True)
+                        zh_e += compute_edit_distance(r, h)
+                        zh_l += max(1, len(r))
+                    elif u.slice_name == "en":
+                        r = _tokenize_eval_units(u.text, "word", strip_punct=True)
+                        h = _tokenize_eval_units(hyp, "word", strip_punct=True)
+                        en_e += compute_edit_distance(r, h)
+                        en_l += max(1, len(r))
+            model.train()
+            emit_colt_metric({
+                "phase": f"{phase}_eval",
+                "step": step,
+                "total_steps": steps,
+                "metrics": {
+                    "cer_zh": round(zh_e / max(1, zh_l), 4),
+                    "wer_en": round(en_e / max(1, en_l), 4),
+                    "sil_halluc_pct": round(100.0 * sil_h / max(1, sil_n), 1),
+                },
+            })
+
         if save_every > 0 and step % save_every == 0 and step < steps:
             ckpt_sd, ckpt_cbs = export_clean_state_dict(model)
             ckpt_path = out_dir / f"{phase}_step{step}.safetensors"
@@ -797,6 +901,13 @@ def run_stage(
             save_safetensors(ckpt_sd, str(ckpt_path))
             if ckpt_cbs:
                 torch.save(ckpt_cbs, ckpt_path.with_suffix(".vq_codebooks.pt"))
+
+    # Copy GPU EMA weights into model at stage end
+    if ema_shadow is not None:
+        with torch.no_grad():
+            for s_p, p in zip(ema_shadow, (p for p in model.parameters() if p.requires_grad)):
+                p.copy_(s_p)
+        del ema_shadow
 
     if enc_adapter is not None:
         del enc_adapter
@@ -1038,6 +1149,12 @@ def main() -> int:
     ap.add_argument("--teacher-ckpt", type=Path, default=None, help="Teacher .safetensors for Stage 2 KD")
     ap.add_argument("--max-per-slice", type=int, default=2000, help="Max utterances per HF language slice")
     ap.add_argument("--steps-override", type=int, default=0, help="Override stage step count (for ablations)")
+    ap.add_argument("--base-steps", type=int, default=0, help="Override stage1 base step count")
+    ap.add_argument("--kd-steps", type=int, default=0, help="Override stage2 KD step count")
+    ap.add_argument("--qat-steps", type=int, default=0, help="Override stage3 QAT step count")
+    ap.add_argument("--ctc-weight", type=float, default=-1.0, help="Override auxiliary CTC loss weight (default recipe)")
+    ap.add_argument("--eval-every", type=int, default=5000, help="Mid-run quick eval interval (0 disables)")
+    ap.add_argument("--save-every", type=int, default=5000, help="Checkpoint save interval (0 disables)")
     ap.add_argument("--batch-size-override", type=int, default=0, help="Override mini-batch size")
     ap.add_argument("--lr-override", type=float, default=0.0, help="Override stage1 base_lr (e.g. 0.001 for small batch)")
     ap.add_argument("--fbank-cache", type=Path, default=None, help="Cache file (.pt) for precomputed (train_pool, eval_pool) Fbank utterances")
@@ -1063,6 +1180,8 @@ def main() -> int:
         tr["batch_size"] = args.batch_size_override
     if args.lr_override > 0.0:
         tr["base_lr"] = args.lr_override
+    if args.ctc_weight >= 0.0:
+        tr["ctc_weight"] = args.ctc_weight
     q_cfg = recipe["quantization"]
     export_scheme = q_cfg["vq_scheme"] if q_cfg.get("vq_scheme", "none") != "none" else q_cfg["scheme"]
 
@@ -1108,7 +1227,8 @@ def main() -> int:
             tokenizer.save(args.export_manifest_dir / f"tokenizer_{cfg.vocab_size}", metadata=tok_meta)
 
     # 3. Gate 0 startup hygiene assertions (fail fast in < 5s)
-    validate_corpus_hygiene(train_pool, eval_pool, tokenizer, min_punct_rate=0.25, max_oov_rate=0.05)
+    # Large corpora mix unpunctuated AISHELL/LibriSpeech with punctuated FLEURS/ASCEND
+    validate_corpus_hygiene(train_pool, eval_pool, tokenizer, min_punct_rate=0.08, max_oov_rate=0.05)
     if args.prepare_only:
         emit_colt_metric({"phase": "prepare_done", "pct": 100})
         return 0
@@ -1121,9 +1241,11 @@ def main() -> int:
         load_clean_state_dict(model, sd_init, allow_missing_ctc=True)
         print(f"Warm-started from {args.resume}", flush=True)
 
+    ema_decay = float(tr.get("ema_decay", 0.999))
+
     # Stage 1: Base TDT + CTC
     if args.stage in ("base", "all"):
-        s1_steps = args.steps_override or int(tr["stage1_steps"])
+        s1_steps = args.base_steps or args.steps_override or int(tr["stage1_steps"])
         ok = run_stage(
             phase="stage1_base",
             model=model,
@@ -1138,9 +1260,16 @@ def main() -> int:
             fastemit_lambda=float(tr["tdt_fastemit_lambda"]),
             device=device,
             out_dir=args.out_dir,
+            save_every=args.save_every,
+            ema_decay=ema_decay,
+            eval_pool=eval_pool,
+            eval_every=args.eval_every,
         )
         if not ok:
             return 75
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        base_sd, _ = export_clean_state_dict(model)
+        save_safetensors(base_sd, str(args.out_dir / "stage1_base_final.safetensors"))
 
     # Stage 2: Teacher-Student KD
     if args.stage in ("kd", "all") and args.teacher_recipe and args.teacher_ckpt:
@@ -1148,7 +1277,7 @@ def main() -> int:
         t_cfg = ZapformerConfig.from_recipe(t_recipe)
         teacher = ZapformerAsrModel(t_cfg).to(device)
         load_clean_state_dict(teacher, load_safetensors(str(args.teacher_ckpt)), allow_missing_ctc=True)
-        s2_steps = args.steps_override or int(tr["stage2_kd_steps"])
+        s2_steps = args.kd_steps or args.steps_override or int(tr["stage2_kd_steps"])
         ok = run_stage(
             phase="stage2_kd",
             model=model,
@@ -1167,6 +1296,10 @@ def main() -> int:
             kd_hidden_weight=float(tr["kd_hidden_weight"]),
             kd_logit_weight=float(tr["kd_logit_weight"]),
             kd_temperature=float(tr["kd_temperature"]),
+            save_every=args.save_every,
+            ema_decay=ema_decay,
+            eval_pool=eval_pool,
+            eval_every=args.eval_every,
         )
         del teacher
         gc.collect()
@@ -1179,7 +1312,7 @@ def main() -> int:
     if args.stage in ("qat", "all"):
         q_stats = attach_qat(model, export_scheme)
         print(f"Attached QAT ({export_scheme}): {json.dumps(q_stats)}", flush=True)
-        s3_steps = args.steps_override or int(tr["stage3_qat_steps"])
+        s3_steps = args.qat_steps or args.steps_override or int(tr["stage3_qat_steps"])
         ok = run_stage(
             phase="stage3_qat",
             model=model,
@@ -1194,6 +1327,10 @@ def main() -> int:
             fastemit_lambda=float(tr["tdt_fastemit_lambda"]),
             device=device,
             out_dir=args.out_dir,
+            save_every=args.save_every,
+            ema_decay=ema_decay,
+            eval_pool=eval_pool,
+            eval_every=args.eval_every,
         )
         if not ok:
             return 75

@@ -1191,12 +1191,10 @@ void tdt_pruned_dp_f32(
 
     size_t grid_sz = (size_t)T1 * (size_t)U1;
     size_t tu_sz = (size_t)T * (size_t)U1;
-    float* alpha = (float*)malloc(grid_sz * sizeof(float));
-    float* beta  = (float*)malloc(grid_sz * sizeof(float));
-    float* b_full = (float*)malloc(tu_sz * sizeof(float));
-    float* y_full = (float*)malloc(tu_sz * sizeof(float));
-    float* d_full = (float*)malloc(tu_sz * (size_t)D * sizeof(float));
 
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic)
+#endif
     for (int b = 0; b < B; ++b) {
         int t_len = enc_lens[b];
         int u_len = tgt_lens[b];
@@ -1206,6 +1204,11 @@ void tdt_pruned_dp_f32(
             log_z_out[b] = NEG_INF;
             continue;
         }
+        float* alpha = (float*)malloc(grid_sz * sizeof(float));
+        float* beta  = (float*)malloc(grid_sz * sizeof(float));
+        float* b_full = (float*)malloc(tu_sz * sizeof(float));
+        float* y_full = (float*)malloc(tu_sz * sizeof(float));
+        float* d_full = (float*)malloc(tu_sz * (size_t)D * sizeof(float));
         for (size_t i = 0; i < grid_sz; ++i) { alpha[i] = NEG_INF; beta[i] = NEG_INF; }
         for (size_t i = 0; i < tu_sz; ++i) { b_full[i] = NEG_INF; y_full[i] = NEG_INF; }
         for (size_t i = 0; i < tu_sz * (size_t)D; ++i) d_full[i] = NEG_INF;
@@ -1261,7 +1264,10 @@ void tdt_pruned_dp_f32(
 
         float log_z = alpha[t_len * U1 + u_len];
         log_z_out[b] = log_z;
-        if (log_z <= NEG_THR) continue;
+        if (log_z <= NEG_THR) {
+            free(alpha); free(beta); free(b_full); free(y_full); free(d_full);
+            continue;
+        }
 
         /* Backward beta */
         beta[t_len * U1 + u_len] = 0.0f;
@@ -1325,9 +1331,8 @@ void tdt_pruned_dp_f32(
                 }
             }
         }
+        free(alpha); free(beta); free(b_full); free(y_full); free(d_full);
     }
-
-    free(alpha); free(beta); free(b_full); free(y_full); free(d_full);
 }
 """
 
@@ -1353,7 +1358,14 @@ def _get_tdt_c_lib() -> Any:
             c_path = Path(tempfile.gettempdir()) / f"sona_tdt_dp_{key}.c"
             c_path.write_text(_TDT_C_SRC, encoding="utf-8")
             tmp_so = so_path.with_suffix(".tmp.so")
-            subprocess.run([cc, "-O3", "-shared", "-fPIC", str(c_path), "-lm", "-o", str(tmp_so)], check=True)
+            # Try OpenMP for multi-core batch parallelism on Linux/A100, fallback cleanly on macOS clang
+            res = subprocess.run(
+                [cc, "-O3", "-fopenmp", "-shared", "-fPIC", str(c_path), "-lm", "-o", str(tmp_so)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if res.returncode != 0:
+                subprocess.run([cc, "-O3", "-shared", "-fPIC", str(c_path), "-lm", "-o", str(tmp_so)], check=True)
             tmp_so.replace(so_path)
         lib = ctypes.CDLL(str(so_path))
         f32_p = ctypes.POINTER(ctypes.c_float)
