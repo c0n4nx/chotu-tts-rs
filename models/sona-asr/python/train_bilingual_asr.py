@@ -327,7 +327,7 @@ def load_hf_bilingual_corpora(
                     feats_i = fbank(pcm_i)
                     if feats_i.shape[0] < 16 or not np.isfinite(feats_i).all():
                         return None
-                    return (idx_i, norm_i, h_i, pcm_i, feats_i)
+                    return (idx_i, norm_i, h_i, pcm_i, feats_i.astype(np.float16))
 
                 from concurrent.futures import ThreadPoolExecutor
 
@@ -354,6 +354,8 @@ def load_hf_bilingual_corpora(
                         if pass_name == "eval":
                             eval_text_hashes.add(h)
                         counts[slice_name] = counts.get(slice_name, 0) + 1
+                del table, texts_col, audios_col, candidates
+                gc.collect()
             emit_colt_metric({
                 "phase": "data",
                 "message": f"loaded {repo_id} ({pass_name})",
@@ -371,7 +373,7 @@ def load_hf_bilingual_corpora(
             dur_samples = int(rng.uniform(0.5, 2.0) * 16000)
             amp = float(rng.choice([0.0, 1e-4, 5e-4, 2e-3]))
             pcm = (np_rng.standard_normal(dur_samples).astype(np.float32) * amp)
-            feats = fbank(pcm)
+            feats = fbank(pcm).astype(np.float16)
             utt_id = f"sil_{split_tag}_{i}"
             if wav_export_dir is not None:
                 wav_p = wav_export_dir / "wavs" / f"{utt_id}.wav"
@@ -429,7 +431,7 @@ def collate_batch(
     tok_lists: List[List[int]] = []
     for i, u in enumerate(batch):
         t = u.fbank.shape[0]
-        feats[i, :t] = torch.from_numpy(u.fbank)
+        feats[i, :t] = torch.from_numpy(np.array(u.fbank, dtype=np.float32, copy=True))
         feat_lens[i] = t
         tok_lists.append([] if u.slice_name == "silence" else tokenizer.encode(u.text))
     max_u = max((len(x) for x in tok_lists), default=0)
@@ -512,7 +514,7 @@ def evaluate_quantized_tzf(
     sil_total = sil_hallucinations = 0
 
     for u in eval_pool:
-        feats = torch.from_numpy(u.fbank).unsqueeze(0).to(device)
+        feats = torch.from_numpy(np.array(u.fbank, dtype=np.float32, copy=True)).unsqueeze(0).to(device)
         flens = torch.tensor([u.fbank.shape[0]], dtype=torch.long, device=device)
         enc_out, enc_lens = model.forward_encoder(feats, flens, chunk_size=-1)
         pred_ids = model.greedy_decode_tdt(enc_out, enc_lens)[0]
@@ -864,7 +866,7 @@ def run_stage(
             zh_e = zh_l = en_e = en_l = sil_h = sil_n = 0
             with torch.no_grad():
                 for u in mini_eval:
-                    fx = torch.from_numpy(u.fbank).unsqueeze(0).to(device)
+                    fx = torch.from_numpy(np.array(u.fbank, dtype=np.float32, copy=True)).unsqueeze(0).to(device)
                     fl = torch.tensor([u.fbank.shape[0]], dtype=torch.long, device=device)
                     eo, el = model.forward_encoder(fx, fl)
                     hyp = tokenizer.decode(model.greedy_decode_tdt(eo, el)[0])
@@ -1135,6 +1137,47 @@ def run_smoke_test() -> None:
 # Main CLI
 # ---------------------------------------------------------------------------
 
+def save_fbank_memmap_cache(
+    cache_dir: Path,
+    train_pool: Sequence[Utterance],
+    eval_pool: Sequence[Utterance],
+) -> None:
+    """Persist Fbank pools as flat float16 raw binaries + JSON index (zero pickle RAM spike!)."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    meta: Dict[str, Any] = {}
+    for split_name, pool in [("train", train_pool), ("eval", eval_pool)]:
+        bin_path = cache_dir / f"{split_name}_fbank.f16"
+        entries = []
+        offset = 0
+        with bin_path.open("wb") as fh:
+            for u in pool:
+                arr = np.ascontiguousarray(u.fbank, dtype=np.float16)
+                t_len = int(arr.shape[0])
+                fh.write(arr.tobytes())
+                entries.append([u.utt_id, u.slice_name, u.text, offset, t_len])
+                offset += t_len
+        meta[split_name] = {"total_frames": offset, "entries": entries}
+    tmp_idx = cache_dir / "index.json.tmp"
+    tmp_idx.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    tmp_idx.replace(cache_dir / "index.json")
+
+
+def load_fbank_memmap_cache(cache_dir: Path) -> Tuple[List[Utterance], List[Utterance]]:
+    """Open flat float16 Fbank cache via read-only OS mmap (shared across multi-GPU workers)."""
+    meta = json.loads((cache_dir / "index.json").read_text(encoding="utf-8"))
+    pools: Dict[str, List[Utterance]] = {}
+    for split_name in ("train", "eval"):
+        info = meta[split_name]
+        total_frames = int(info["total_frames"])
+        bin_path = cache_dir / f"{split_name}_fbank.f16"
+        mm = np.memmap(str(bin_path), dtype=np.float16, mode="r", shape=(total_frames, 80))
+        pools[split_name] = [
+            Utterance(utt_id=row[0], slice_name=row[1], text=row[2], fbank=mm[row[3] : row[3] + row[4]])
+            for row in info["entries"]
+        ]
+    return pools["train"], pools["eval"]
+
+
 def main() -> int:
     signal.signal(signal.SIGUSR1, _on_preempt_signal)
     signal.signal(signal.SIGTERM, _on_preempt_signal)
@@ -1188,12 +1231,11 @@ def main() -> int:
     device = torch.device("cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu"))
     print(f"Starting {recipe['name']} ({recipe['format']}, {export_scheme}) on {device}", flush=True)
 
-    # 1. Load real HF bilingual corpora (reusing precomputed Fbank cache when present!)
-    if args.fbank_cache is not None and args.fbank_cache.is_file():
-        emit_colt_metric({"phase": "data", "message": f"loading cached Fbank pools from {args.fbank_cache}", "pct": 10})
-        cached = torch.load(str(args.fbank_cache), weights_only=False)
-        train_pool = [Utterance(*row) for row in cached["train"]]
-        eval_pool = [Utterance(*row) for row in cached["eval"]]
+    # 1. Load real HF bilingual corpora (reusing zero-RAM float16 memmap Fbank cache when present!)
+    cache_ready = args.fbank_cache is not None and (args.fbank_cache / "index.json").is_file()
+    if cache_ready and args.fbank_cache is not None:
+        emit_colt_metric({"phase": "data", "message": f"mmap-loading cached Fbank pools from {args.fbank_cache}", "pct": 10})
+        train_pool, eval_pool = load_fbank_memmap_cache(args.fbank_cache)
     else:
         emit_colt_metric({"phase": "data", "message": "loading HF bilingual corpora", "pct": 5})
         train_pool, eval_pool = load_hf_bilingual_corpora(
@@ -1203,14 +1245,7 @@ def main() -> int:
             wav_export_dir=args.export_manifest_dir,
         )
         if args.fbank_cache is not None:
-            args.fbank_cache.parent.mkdir(parents=True, exist_ok=True)
-            torch.save(
-                {
-                    "train": [(u.utt_id, u.slice_name, u.text, u.fbank) for u in train_pool],
-                    "eval": [(u.utt_id, u.slice_name, u.text, u.fbank) for u in eval_pool],
-                },
-                str(args.fbank_cache),
-            )
+            save_fbank_memmap_cache(args.fbank_cache, train_pool, eval_pool)
 
     # 2. Load or build bilingual zh-Hans + en tokenizer
     if args.tokenizer is not None and args.tokenizer.exists():

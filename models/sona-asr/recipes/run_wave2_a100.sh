@@ -27,7 +27,7 @@ MICRO_QAT_STEPS="${SONA_MICRO_QAT_STEPS:-10000}"
 CTC_WEIGHT="${SONA_CTC_WEIGHT:-0.5}"
 
 mkdir -p "$CACHE_ROOT" "$OUT_ROOT"
-FBANK_CACHE="$CACHE_ROOT/fbank_${MAX_PER_SLICE}.pt"
+FBANK_CACHE="$CACHE_ROOT/fbank_${MAX_PER_SLICE}_mmap"
 
 emit_metric() {
   printf '@@colt-metric %s\n' "$1"
@@ -47,7 +47,7 @@ print("C99 OpenMP Pruned TDT DP accelerator ready!", flush=True)
 '
 
 # 1. Build/reuse shared ~50k bilingual Fbank cache (8-thread parallel decode + Gate 0 audit)
-if [ ! -f "$FBANK_CACHE" ]; then
+if [ ! -f "$FBANK_CACHE/index.json" ]; then
   emit_metric '{"phase":"prepare","message":"downloading Parquet corpora & building 50k Fbank cache","pct":5}'
   python3 train_bilingual_asr.py \
     --recipe zapformer_nano_8m.json \
