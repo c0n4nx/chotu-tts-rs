@@ -528,16 +528,22 @@ def run_distill_stage(
     save_every: int = 10000,
     log_every: int = 20,
     spec_aug: bool = True,
+    force_cpu_bf16_amp: bool = False,
 ) -> bool:
     use_amp, amp_dtype, use_scaler = select_amp_config(device)
+    if force_cpu_bf16_amp and device.type == "cpu":
+        use_amp, amp_dtype, use_scaler = True, torch.bfloat16, False
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     teacher.eval()
     for p in teacher.parameters():
         p.requires_grad_(False)
     # Run frozen teacher in fp16 on Turing T4 (saves 2x VRAM & 2x speed, zero grad overflow!) or bf16 on Ampere+
-    teacher_amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8) else torch.float16
-    teacher_use_amp = device.type == "cuda"
+    if force_cpu_bf16_amp and device.type == "cpu":
+        teacher_use_amp, teacher_amp_dtype = True, torch.bfloat16
+    else:
+        teacher_amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8) else torch.float16
+        teacher_use_amp = device.type == "cuda"
 
     enc_adapter = nn.Linear(student.cfg.enc_out_dim, teacher.cfg.enc_out_dim, bias=False).to(device)
     trainable = [p for p in student.parameters() if p.requires_grad] + list(enc_adapter.parameters())
@@ -606,8 +612,8 @@ def run_distill_stage(
             with torch.amp.autocast(device.type, enabled=teacher_use_amp, dtype=teacher_amp_dtype):
                 t_enc, t_enc_lens = teacher.forward_encoder(feats_clean, feat_lens_in, chunk_size=-1)
                 t_dec = teacher.forward_decoder(y_in_t)
-                t_ep = teacher.joiner.encoder_proj(t_enc.float())
-                t_dp = teacher.joiner.decoder_proj(t_dec.float())
+                t_ep = teacher.joiner.encoder_proj(t_enc)
+                t_dp = teacher.joiner.decoder_proj(t_dec)
 
         optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast(device.type, enabled=use_amp, dtype=amp_dtype):
@@ -655,13 +661,14 @@ def run_distill_stage(
 
                 # 4. Exact Same-Vocab Joiner Token & Duration Soft-Logit KL Distillation!
                 with torch.no_grad():
-                    j_t = t_dp.shape[-1]
-                    u_idx_t = u_idx_c[:, :t_min, :]
-                    t_dp_pr = t_dp.gather(1, u_idx_t.reshape(b, -1, 1).expand(b, t_min * s_eff, j_t)).view(b, t_min, s_eff, j_t)
-                    t_h = torch.tanh(t_ep[:, :t_min].unsqueeze(2) + t_dp_pr)
-                    t_tok_all = teacher.joiner.output_linear(t_h)  # (B, t_min, S, 7200)
-                    t_tok = t_tok_all.index_select(-1, keep_idx_dev)  # (B, t_min, S, 5416)
-                    t_dur = teacher.joiner.duration_linear(t_h)  # (B, t_min, S, 5)
+                    with torch.amp.autocast(device.type, enabled=teacher_use_amp, dtype=teacher_amp_dtype):
+                        j_t = t_dp.shape[-1]
+                        u_idx_t = u_idx_c[:, :t_min, :]
+                        t_dp_pr = t_dp.gather(1, u_idx_t.reshape(b, -1, 1).expand(b, t_min * s_eff, j_t)).view(b, t_min, s_eff, j_t)
+                        t_h = torch.tanh(t_ep[:, :t_min].unsqueeze(2) + t_dp_pr)
+                        t_tok_all = teacher.joiner.output_linear(t_h)  # (B, t_min, S, 7200)
+                        t_tok = t_tok_all.index_select(-1, keep_idx_dev).float()  # (B, t_min, S, 5416)
+                        t_dur = teacher.joiner.duration_linear(t_h).float()  # (B, t_min, S, 5)
                     t_tok_p = F.softmax(t_tok / temperature, dim=-1)
                     t_dur_p = F.softmax(t_dur / temperature, dim=-1)
 
@@ -1009,6 +1016,7 @@ def run_smoke_test() -> None:
                 eval_every=0,
                 save_every=0,
                 log_every=1,
+                force_cpu_bf16_amp=True,
             )
             assert ok
             assert all(p.grad is None for p in teacher.parameters()), "Frozen teacher got gradients!"
@@ -1035,6 +1043,7 @@ def run_smoke_test() -> None:
                 eval_every=0,
                 save_every=0,
                 log_every=1,
+                force_cpu_bf16_amp=True,
             )
             assert ok_q
             tzf_p, rep = save_and_push_student(stu, name, tok, cdir, "rvq3b", hf_repo="")
