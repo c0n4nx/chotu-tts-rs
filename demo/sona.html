@@ -91,7 +91,7 @@
     <header>
       <div class="brand">
         <h1>Sona-ASR · 浏览器端纯 Rust WASM 中英双语语音识别</h1>
-        <p>Zero-backend · 68.8 KB gzipped WASM SIMD128 · TZF7 (INT4) &amp; TZF8 (3-bit 4D-RVQ, 3.63 MiB) · <a href="./index.html">切换 Chotu-TTS</a></p>
+        <p>Zero-backend · 208 KB WASM SIMD128 · Zipformer v9a &amp; Zapformer v10 (TZF3–TZF8 · INT4 / 3-bit 4D-RVQ) · <a href="./index.html">切换 Chotu-TTS</a></p>
       </div>
       <div class="badges">
         <span class="badge" id="badge-simd">WASM SIMD: checking…</span>
@@ -103,7 +103,8 @@
       <section class="card">
         <h2>1. 模型加载与推理参数</h2>
         <div class="row">
-          <button class="primary" id="btn-load-default">加载默认模型（sona_micro_rvq_4m.tzf）</button>
+          <button class="primary" id="btn-load-default">TinyASR-ZH 裁剪版 (3-bit 4D-RVQ · 中英双语)</button>
+          <button id="btn-load-micro">Sona-Micro-4M (Wave 2 实验版)</button>
           <label class="btn" for="file-model">选择本地 .tzf / .tzf.gz</label>
           <input id="file-model" type="file" accept=".tzf,.gz" />
         </div>
@@ -132,6 +133,7 @@
           <button class="primary" id="btn-mic" disabled>开始麦克风录音</button>
           <button id="btn-sample-zh" disabled>测试中文样例</button>
           <button id="btn-sample-en" disabled>测试英文样例</button>
+          <button id="btn-sample-cs" disabled>测试中英混读</button>
           <label class="btn" for="file-audio">选择音频文件</label>
           <input id="file-audio" type="file" accept="audio/*" />
         </div>
@@ -266,11 +268,11 @@
       $("btn-mic").disabled = false;
       $("btn-sample-zh").disabled = false;
       $("btn-sample-en").disabled = false;
-      $("output").textContent = "模型已加载，请点击“开始麦克风录音”、“测试中文/英文样例”或拖入音频。";
+      $("btn-sample-cs").disabled = false;
+      $("output").textContent = "模型已加载，请点击“开始麦克风录音”、“测试中文/英文/混读样例”或拖入音频。";
     }
 
-    async function loadDefaultModel() {
-      const candidates = ["./models/sona_micro_rvq_4m.tzf", "./models/sona_micro_rvq_4m.tzf.gz"];
+    async function loadModelUrl(candidates) {
       for (const url of candidates) {
         try {
           const res = await fetch(url);
@@ -280,7 +282,15 @@
           }
         } catch (_) {}
       }
-      $("model-status").textContent = "未找到默认模型 ./models/sona_micro_rvq_4m.tzf，请点击“选择本地 .tzf / .tzf.gz”拖入权重。";
+      $("model-status").textContent = `未找到模型 ${candidates[0]}，请点击“选择本地 .tzf / .tzf.gz”拖入权重。`;
+    }
+
+    async function loadDefaultModel() {
+      await loadModelUrl([
+        "./models/sona_tinyasr_zh_rvq3b.tzf",
+        "./models/sona_tinyasr_zh_rvq3b.tzf.gz",
+        "./models/sona_micro_rvq_4m.tzf",
+      ]);
     }
 
     function runTranscribe(rawPcm16k, note = "") {
@@ -384,12 +394,18 @@
     }
 
     $("btn-load-default").addEventListener("click", loadDefaultModel);
+    $("btn-load-micro").addEventListener("click", () =>
+      loadModelUrl(["./models/sona_micro_rvq_4m.tzf", "./models/sona_micro_rvq_4m.tzf.gz"])
+    );
     $("btn-mic").addEventListener("click", toggleMic);
     $("btn-sample-zh").addEventListener("click", () =>
       runSample("./samples/zh_demo.wav", "今天天气非常好，我们一起去公园散步吧。")
     );
     $("btn-sample-en").addEventListener("click", () =>
       runSample("./samples/en_demo.wav", "Hello world, this is a quick test of the speech recognition engine.")
+    );
+    $("btn-sample-cs").addEventListener("click", () =>
+      runSample("./samples/cs_demo.wav", "我今天用 MacBook 测试一下 Speech Recognition 的效果。")
     );
     $("file-model").addEventListener("change", async (e) => {
       const f = e.target.files?.[0];

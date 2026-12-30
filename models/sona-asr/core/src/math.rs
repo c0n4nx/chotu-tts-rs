@@ -114,11 +114,41 @@ pub fn swash(x: f32) -> f32 {
     0.25 * softplus(4.0 * x - 1.0) - 0.08 * x - 0.078_315_42
 }
 
+/// Zipformer `SwooshR(x) = softplus(x - 1.0) - 0.08 * x - 0.313261687`.
+#[inline]
+#[must_use]
+pub fn swoosh_r(x: f32) -> f32 {
+    softplus(x - 1.0) - 0.08 * x - 0.313_261_7
+}
+
+/// Zipformer `SwooshL(x) = softplus(x - 4.0) - 0.08 * x - 0.035`.
+#[inline]
+#[must_use]
+pub fn swoosh_l(x: f32) -> f32 {
+    softplus(x - 4.0) - 0.08 * x - 0.035
+}
+
 /// Applies `swash` in place to a slice.
 #[inline]
 pub fn swash_inplace(x: &mut [f32]) {
     for v in x.iter_mut() {
         *v = swash(*v);
+    }
+}
+
+/// Applies `swoosh_r` in place to a slice.
+#[inline]
+pub fn swoosh_r_inplace(x: &mut [f32]) {
+    for v in x.iter_mut() {
+        *v = swoosh_r(*v);
+    }
+}
+
+/// Applies `swoosh_l` in place to a slice.
+#[inline]
+pub fn swoosh_l_inplace(x: &mut [f32]) {
+    for v in x.iter_mut() {
+        *v = swoosh_l(*v);
     }
 }
 
@@ -327,6 +357,38 @@ pub(crate) fn powf_f64(base: f64, exp: f64) -> f64 {
     } else {
         exp_f64(exp * ln_f64(base))
     }
+}
+
+/// Compact `f64` `atan(x)` without linking `libm::atan` (accurate to `< 1e-12`).
+#[inline]
+#[must_use]
+pub(crate) fn atan_f64(x: f64) -> f64 {
+    let neg = x < 0.0;
+    let ax = if neg { -x } else { x };
+    let (z, offset, sign_z) = if ax > 2.414_213_562_373_095 {
+        // |x| > tan(3*pi/8): atan(x) = pi/2 - atan(1/x)
+        (1.0 / ax, core::f64::consts::FRAC_PI_2, -1.0)
+    } else if ax > 0.414_213_562_373_095_03 {
+        // tan(pi/8) < |x| <= tan(3*pi/8): atan(x) = pi/4 + atan((x - 1)/(x + 1))
+        ((ax - 1.0) / (ax + 1.0), core::f64::consts::FRAC_PI_4, 1.0)
+    } else {
+        (ax, 0.0, 1.0)
+    };
+    let z2 = z * z;
+    // Odd Taylor series on |z| <= tan(pi/8) ≈ 0.4142 converges to ~1e-13 in 11 terms
+    let mut poly = 0.0_f64;
+    let mut p = z;
+    for k in 0..11 {
+        let term = p / ((2 * k + 1) as f64);
+        if (k & 1) == 0 {
+            poly += term;
+        } else {
+            poly -= term;
+        }
+        p *= z2;
+    }
+    let res = offset + sign_z * poly;
+    if neg { -res } else { res }
 }
 
 // --------------------------------------------------------------------------- SIMD vector helpers

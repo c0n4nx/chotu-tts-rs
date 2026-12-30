@@ -1,0 +1,1070 @@
+//! Full Zipformer2 v9a causal encoder supporting stock `TZF3`/`TZF4`/`TZF6` (TinyASR `zh`,
+//! `en-es-it-pt`, `en-ru-uk`, etc.) and `TZF8` (4D-VQ / 4D-RVQ compressed Zipformer models).
+//! Pure Rust, `#![forbid(unsafe_code)]`, zero `libm`, `wasm32::simd128` accelerated.
+
+use crate::fbank::FBANK_BINS;
+use crate::format::TzfArchive;
+use crate::math::{
+    Linear, atan_f64, exp_fast, gemm_attn_qk, gemm_attn_wv, ln_f64, sigmoid_inplace, sin_cos_f64,
+    softmax_inplace, swoosh_l_inplace, swoosh_r_inplace, tanh_fast,
+};
+
+const FW: usize = 19; // frequency width after the 3 front-end 3x3 convolutions on 80 mel bins
+
+#[inline]
+fn add_slice(dst: &mut [f32], src: &[f32]) {
+    for (a, &b) in dst.iter_mut().zip(src) {
+        *a += b;
+    }
+}
+
+fn transpose_2d(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut y = vec![0.0f32; rows * cols];
+    for r in 0..rows {
+        for c in 0..cols {
+            y[c * rows + r] = x[r * cols + c];
+        }
+    }
+    y
+}
+
+fn convert_num_channels(x: &[f32], t: usize, from_d: usize, to_d: usize) -> Vec<f32> {
+    if from_d == to_d {
+        return x.to_vec();
+    }
+    let mut y = vec![0.0f32; t * to_d];
+    let copy_d = from_d.min(to_d);
+    for i in 0..t {
+        y[i * to_d..i * to_d + copy_d].copy_from_slice(&x[i * from_d..i * from_d + copy_d]);
+    }
+    y
+}
+
+// --------------------------------------------------------------------------- BiasNorm
+
+#[derive(Debug, Clone)]
+struct BiasNorm {
+    bias: Vec<f32>,
+    scale: f32,
+}
+
+impl BiasNorm {
+    fn load(ar: &mut TzfArchive<'_>, prefix: &str, dim: usize) -> Result<Self, String> {
+        let bias = ar.take_f32_vec(&format!("{prefix}.bias"), dim)?;
+        let log_scale = ar.take_scalar(&format!("{prefix}.log_scale"))?;
+        Ok(Self {
+            bias,
+            scale: exp_fast(log_scale),
+        })
+    }
+
+    fn apply(&self, x: &mut [f32], d: usize) {
+        let inv_d = 1.0 / (d as f32);
+        for row in x.chunks_exact_mut(d) {
+            let mut sq = 0.0f32;
+            for (v, &b) in row.iter().zip(&self.bias) {
+                let diff = *v - b;
+                sq += diff * diff;
+            }
+            let mult = self.scale / (sq * inv_d).max(1e-12).sqrt();
+            for v in row.iter_mut() {
+                *v *= mult;
+            }
+        }
+    }
+}
+
+// --------------------------------------------------------------------------- SimpleDownsample
+
+#[derive(Debug, Clone)]
+struct SimpleDownsample {
+    ds: usize,
+    weights: Vec<f32>, // softmax(bias), len = ds
+}
+
+impl SimpleDownsample {
+    fn load(ar: &mut TzfArchive<'_>, prefix: &str, ds: usize) -> Result<Self, String> {
+        let mut w = ar.take_f32_vec(&format!("{prefix}.bias"), ds)?;
+        softmax_inplace(&mut w);
+        Ok(Self { ds, weights: w })
+    }
+
+    fn forward(&self, x: &[f32], t: usize, d: usize) -> (Vec<f32>, usize) {
+        let ds = self.ds;
+        if ds <= 1 || t == 0 {
+            return (x.to_vec(), t);
+        }
+        let td = t.div_ceil(ds);
+        let mut y = vec![0.0f32; td * d];
+        for i in 0..td {
+            let dst = &mut y[i * d..(i + 1) * d];
+            for (k, &w) in self.weights.iter().enumerate().take(ds) {
+                let src_t = (i * ds + k).min(t - 1);
+                let src = &x[src_t * d..(src_t + 1) * d];
+                for c in 0..d {
+                    dst[c] += w * src[c];
+                }
+            }
+        }
+        (y, td)
+    }
+}
+
+// --------------------------------------------------------------------------- Front-end (ZipEmbed)
+
+#[derive(Debug, Clone)]
+struct ZipEmbed {
+    c0: Linear,
+    c1: Linear,
+    c2: Linear,
+    c0_ch: usize,
+    c1_ch: usize,
+    c2_ch: usize,
+    dw_w: Vec<f32>, // 49 x c2_ch (tap-major)
+    dw_b: Vec<f32>, // c2_ch
+    pw1: Linear,
+    pw2: Linear,
+    out: Linear,
+    out_norm: BiasNorm,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn conv3_swoosh_r(
+    x: &[f32],
+    t: usize,
+    f: usize,
+    cin: usize,
+    lin: &Linear,
+    st: usize,
+    sf: usize,
+    pf: usize,
+    pad_t: usize,
+) -> (Vec<f32>, usize, usize) {
+    let to = (t - 3) / st + 1;
+    let fo = (f + 2 * pf - 3) / sf + 1;
+    let cout = lin.out_dim();
+    let k_dim = cin * 9;
+    let mut col = vec![0.0f32; to * fo * k_dim];
+    for i in 0..to {
+        for j in 0..fo {
+            let row = &mut col[(i * fo + j) * k_dim..(i * fo + j + 1) * k_dim];
+            for a in 0..3 {
+                let tt = i * st + a;
+                for b in 0..3 {
+                    let ff = (j * sf + b) as isize - (pf as isize);
+                    if ff >= 0 && (ff as usize) < f {
+                        let s0 = (tt * f + ff as usize) * cin;
+                        let tap = a * 3 + b;
+                        for ci in 0..cin {
+                            row[ci * 9 + tap] = x[s0 + ci];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut yb = lin.apply(&col, to * fo);
+    swoosh_r_inplace(&mut yb);
+    if pad_t == 0 {
+        (yb, to, fo)
+    } else {
+        let mut y = vec![0.0f32; (to + 2 * pad_t) * fo * cout];
+        let start = pad_t * fo * cout;
+        y[start..start + yb.len()].copy_from_slice(&yb);
+        (y, to, fo)
+    }
+}
+
+impl ZipEmbed {
+    fn load(ar: &mut TzfArchive<'_>, d0: usize) -> Result<Self, String> {
+        let c0_shape = ar
+            .tensor_shape("encoder_embed.conv.0.weight")
+            .ok_or_else(|| "zipformer: missing encoder_embed.conv.0.weight".to_string())?
+            .to_vec();
+        let c1_shape = ar
+            .tensor_shape("encoder_embed.conv.4.weight")
+            .ok_or_else(|| "zipformer: missing encoder_embed.conv.4.weight".to_string())?
+            .to_vec();
+        let c2_shape = ar
+            .tensor_shape("encoder_embed.conv.7.weight")
+            .ok_or_else(|| "zipformer: missing encoder_embed.conv.7.weight".to_string())?
+            .to_vec();
+        let c0_ch = *c0_shape
+            .first()
+            .ok_or_else(|| "zipformer: invalid conv.0 shape".to_string())?;
+        let c1_ch = *c1_shape
+            .first()
+            .ok_or_else(|| "zipformer: invalid conv.4 shape".to_string())?;
+        let c2_ch = *c2_shape
+            .first()
+            .ok_or_else(|| "zipformer: invalid conv.7 shape".to_string())?;
+
+        let c0 = ar.take_linear("encoder_embed.conv.0", true, Some(c0_ch), Some(9))?;
+        let c1 = ar.take_linear("encoder_embed.conv.4", true, Some(c1_ch), Some(c0_ch * 9))?;
+        let c2 = ar.take_linear("encoder_embed.conv.7", true, Some(c2_ch), Some(c1_ch * 9))?;
+
+        let dw_raw = ar.take_f32_vec("encoder_embed.convnext.depthwise_conv.weight", c2_ch * 49)?;
+        let dw_w = transpose_2d(&dw_raw, c2_ch, 49);
+        let dw_b = ar.take_f32_vec("encoder_embed.convnext.depthwise_conv.bias", c2_ch)?;
+        let pw1 = ar.take_linear(
+            "encoder_embed.convnext.pointwise_conv1",
+            true,
+            None,
+            Some(c2_ch),
+        )?;
+        let pw2 = ar.take_linear(
+            "encoder_embed.convnext.pointwise_conv2",
+            true,
+            Some(c2_ch),
+            Some(pw1.out_dim()),
+        )?;
+        let out = ar.take_linear("encoder_embed.out", true, Some(d0), Some(FW * c2_ch))?;
+        let out_norm = BiasNorm::load(ar, "encoder_embed.out_norm", d0)?;
+
+        Ok(Self {
+            c0,
+            c1,
+            c2,
+            c0_ch,
+            c1_ch,
+            c2_ch,
+            dw_w,
+            dw_b,
+            pw1,
+            pw2,
+            out,
+            out_norm,
+        })
+    }
+
+    /// Features `(t x 80)` -> `(tc x d0)` with `tc = (t - 7) / 2` (requires `t >= 9`).
+    fn forward(&self, feats: &[f32], t: usize) -> (Vec<f32>, usize) {
+        let (x0, t0, f0) = conv3_swoosh_r(feats, t, FBANK_BINS, 1, &self.c0, 1, 1, 1, 0);
+        let (x1, t1, f1) = conv3_swoosh_r(&x0, t0, f0, self.c0_ch, &self.c1, 2, 2, 0, 0);
+        drop(x0);
+        let (rows, tc, _) = conv3_swoosh_r(&x1, t1, f1, self.c1_ch, &self.c2, 1, 2, 0, 3);
+        drop(x1);
+
+        let c3 = self.c2_ch;
+        let row_len = FW * c3;
+        let mut y = vec![0.0f32; tc * row_len];
+        for i in 0..tc {
+            for f in 0..FW {
+                let dst = &mut y[i * row_len + f * c3..i * row_len + (f + 1) * c3];
+                dst.copy_from_slice(&self.dw_b);
+                let f_lo = 3usize.saturating_sub(f);
+                let f_hi = 7.min(FW + 3 - f);
+                for dt in 0..7 {
+                    let row_t = (i + dt) * row_len;
+                    for df in f_lo..f_hi {
+                        let ff = f + df - 3;
+                        let w_tap = &self.dw_w[(dt * 7 + df) * c3..(dt * 7 + df + 1) * c3];
+                        let x_tap = &rows[row_t + ff * c3..row_t + (ff + 1) * c3];
+                        for c in 0..c3 {
+                            dst[c] += w_tap[c] * x_tap[c];
+                        }
+                    }
+                }
+            }
+        }
+        let mut h = self.pw1.apply(&y, tc * FW);
+        drop(y);
+        swoosh_l_inplace(&mut h);
+        let mut z = self.pw2.apply(&h, tc * FW);
+        drop(h);
+        add_slice(&mut z, &rows[3 * row_len..(3 + tc) * row_len]);
+        drop(rows);
+
+        // Permute `(f, c)` -> `(c, f)` to match PyTorch Conv2dSubsampling flattening
+        let mut z_cf = vec![0.0f32; tc * row_len];
+        for i in 0..tc {
+            let src = &z[i * row_len..(i + 1) * row_len];
+            let dst = &mut z_cf[i * row_len..(i + 1) * row_len];
+            for f in 0..FW {
+                for c in 0..c3 {
+                    dst[c * FW + f] = src[f * c3 + c];
+                }
+            }
+        }
+        drop(z);
+
+        let mut out = self.out.apply(&z_cf, tc);
+        self.out_norm.apply(&mut out, self.out.out_dim());
+        (out, tc)
+    }
+}
+
+// --------------------------------------------------------------------------- CompactRelPositionalEncoding
+
+/// Exact parity with `zipformer.py::CompactRelPositionalEncoding(pos_dim, length_factor=1.0)`.
+/// Returns `(2 * t - 1) x pos_dim` for relative offsets `-(t - 1)..=(t - 1)`.
+fn compact_rel_pos_encoding(t: usize, pos_dim: usize) -> Vec<f32> {
+    let n = 2 * t - 1;
+    let mut pe = vec![0.0f32; n * pos_dim];
+    let cl = (pos_dim as f64).sqrt();
+    let ln_cl = ln_f64(cl);
+    let ls = (pos_dim as f64) / (2.0 * core::f64::consts::PI);
+    let half = pos_dim / 2;
+
+    for row_idx in 0..n {
+        let off = (row_idx as isize) - ((t as isize) - 1);
+        let x = off as f64;
+        let ax = x.abs();
+        let sign = if off < 0 {
+            -1.0
+        } else if off > 0 {
+            1.0
+        } else {
+            0.0
+        };
+        let xc = cl * sign * (ln_f64(ax + cl) - ln_cl);
+        let xa = atan_f64(xc / ls);
+        let dst = &mut pe[row_idx * pos_dim..(row_idx + 1) * pos_dim];
+        for k in 0..half {
+            let (s, c) = sin_cos_f64(xa * ((k + 1) as f64));
+            dst[2 * k] = c as f32;
+            dst[2 * k + 1] = s as f32;
+        }
+        dst[pos_dim - 1] = 1.0;
+    }
+    pe
+}
+
+// --------------------------------------------------------------------------- Zipformer2 Blocks
+
+#[derive(Debug, Clone)]
+struct ZipFfn {
+    in_proj: Linear,
+    out_proj: Linear,
+}
+
+impl ZipFfn {
+    fn load(ar: &mut TzfArchive<'_>, prefix: &str, dim: usize) -> Result<Self, String> {
+        let in_proj = ar.take_linear(&format!("{prefix}.in_proj"), true, None, Some(dim))?;
+        let out_proj = ar.take_linear(
+            &format!("{prefix}.out_proj"),
+            true,
+            Some(dim),
+            Some(in_proj.out_dim()),
+        )?;
+        Ok(Self { in_proj, out_proj })
+    }
+
+    fn forward(&self, x: &[f32], t: usize) -> Vec<f32> {
+        let mut h = self.in_proj.apply(x, t);
+        swoosh_l_inplace(&mut h);
+        self.out_proj.apply(&h, t)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ZipAttnWeights {
+    in_proj: Linear,
+    linear_pos: Linear,
+    heads: usize,
+    q_dim: usize,
+    p_dim: usize,
+}
+
+impl ZipAttnWeights {
+    fn load(
+        ar: &mut TzfArchive<'_>,
+        prefix: &str,
+        dim: usize,
+        pos_dim: usize,
+        heads: usize,
+        q_dim: usize,
+        p_dim: usize,
+    ) -> Result<Self, String> {
+        let in_proj = ar.take_linear(
+            &format!("{prefix}.in_proj"),
+            true,
+            Some(heads * (2 * q_dim + p_dim)),
+            Some(dim),
+        )?;
+        let linear_pos = ar.take_linear(
+            &format!("{prefix}.linear_pos"),
+            false,
+            Some(heads * p_dim),
+            Some(pos_dim),
+        )?;
+        Ok(Self {
+            in_proj,
+            linear_pos,
+            heads,
+            q_dim,
+            p_dim,
+        })
+    }
+
+    /// Returns attention weight matrix `heads x t x t` (row-major).
+    fn forward(
+        &self,
+        x: &[f32],
+        t: usize,
+        pos_emb: &[f32],
+        chunk: usize,
+        left_chunks: usize,
+    ) -> Vec<f32> {
+        let h = self.heads;
+        let qd = self.q_dim;
+        let pd = self.p_dim;
+        let qtot = h * qd;
+        let qkp_dim = 2 * qtot + h * pd;
+        let qkp = self.in_proj.apply(x, t);
+
+        let mut q = vec![0.0f32; h * t * qd];
+        let mut k = vec![0.0f32; h * t * qd];
+        let mut p = vec![0.0f32; h * t * pd];
+        for i in 0..t {
+            let row = &qkp[i * qkp_dim..(i + 1) * qkp_dim];
+            for hi in 0..h {
+                q[(hi * t + i) * qd..(hi * t + i + 1) * qd]
+                    .copy_from_slice(&row[hi * qd..(hi + 1) * qd]);
+                k[(hi * t + i) * qd..(hi * t + i + 1) * qd]
+                    .copy_from_slice(&row[qtot + hi * qd..qtot + (hi + 1) * qd]);
+                p[(hi * t + i) * pd..(hi * t + i + 1) * pd]
+                    .copy_from_slice(&row[2 * qtot + hi * pd..2 * qtot + (hi + 1) * pd]);
+            }
+        }
+        drop(qkp);
+
+        let n_lags = 2 * t - 1;
+        let pos_proj = self.linear_pos.apply(pos_emb, n_lags); // n_lags x (h * pd)
+        let mut pos_h = vec![0.0f32; h * n_lags * pd];
+        for lag in 0..n_lags {
+            let row = &pos_proj[lag * h * pd..(lag + 1) * h * pd];
+            for hi in 0..h {
+                pos_h[(hi * n_lags + lag) * pd..(hi * n_lags + lag + 1) * pd]
+                    .copy_from_slice(&row[hi * pd..(hi + 1) * pd]);
+            }
+        }
+        drop(pos_proj);
+
+        let mut scores = vec![0.0f32; h * t * t];
+        let mut pos_all = vec![0.0f32; t * n_lags];
+        for hi in 0..h {
+            let qh = &q[hi * t * qd..(hi + 1) * t * qd];
+            let kh = &k[hi * t * qd..(hi + 1) * t * qd];
+            let qk = gemm_attn_qk(qh, t, kh, t, qd, qd, 0);
+            let sh = &mut scores[hi * t * t..(hi + 1) * t * t];
+            sh.copy_from_slice(&qk);
+
+            // (t x pd) @ (n_lags x pd)^T -> (t x n_lags)
+            let ph = &p[hi * t * pd..(hi + 1) * t * pd];
+            let rph = &pos_h[hi * n_lags * pd..(hi + 1) * n_lags * pd];
+            for i in 0..t {
+                let pi = &ph[i * pd..(i + 1) * pd];
+                let dst = &mut pos_all[i * n_lags..(i + 1) * n_lags];
+                for lag in 0..n_lags {
+                    let rl = &rph[lag * pd..(lag + 1) * pd];
+                    let mut acc = 0.0f32;
+                    for d in 0..pd {
+                        acc += pi[d] * rl[d];
+                    }
+                    dst[lag] = acc;
+                }
+            }
+
+            // Gather lag = (t - 1) - i + j (exact parity with as_strided in zipformer.py)
+            for i in 0..t {
+                let srow = &mut sh[i * t..(i + 1) * t];
+                let prow = &pos_all[i * n_lags..(i + 1) * n_lags];
+                let base_lag = (t - 1) - i;
+                for j in 0..t {
+                    srow[j] += prow[base_lag + j];
+                }
+                if let Some(ci) = i.checked_div(chunk) {
+                    let lo = ci.saturating_sub(left_chunks) * chunk;
+                    let hi_lim = ((ci + 1) * chunk).min(t);
+                    for s in &mut srow[..lo] {
+                        *s = -1000.0;
+                    }
+                    for s in &mut srow[hi_lim..] {
+                        *s = -1000.0;
+                    }
+                }
+                softmax_inplace(srow);
+            }
+        }
+        scores
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ZipSelfAttn {
+    in_proj: Linear,
+    out_proj: Linear,
+    heads: usize,
+    v_dim: usize,
+}
+
+impl ZipSelfAttn {
+    fn load(
+        ar: &mut TzfArchive<'_>,
+        prefix: &str,
+        dim: usize,
+        heads: usize,
+        v_dim: usize,
+    ) -> Result<Self, String> {
+        let in_proj = ar.take_linear(
+            &format!("{prefix}.in_proj"),
+            true,
+            Some(heads * v_dim),
+            Some(dim),
+        )?;
+        let out_proj = ar.take_linear(
+            &format!("{prefix}.out_proj"),
+            true,
+            Some(dim),
+            Some(heads * v_dim),
+        )?;
+        Ok(Self {
+            in_proj,
+            out_proj,
+            heads,
+            v_dim,
+        })
+    }
+
+    fn forward(&self, x: &[f32], t: usize, attn_weights: &[f32]) -> Vec<f32> {
+        let h = self.heads;
+        let vd = self.v_dim;
+        let vtot = h * vd;
+        let v = self.in_proj.apply(x, t);
+
+        let mut vh = vec![0.0f32; h * t * vd];
+        for i in 0..t {
+            let row = &v[i * vtot..(i + 1) * vtot];
+            for hi in 0..h {
+                vh[(hi * t + i) * vd..(hi * t + i + 1) * vd]
+                    .copy_from_slice(&row[hi * vd..(hi + 1) * vd]);
+            }
+        }
+        drop(v);
+
+        let mut out_v = vec![0.0f32; t * vtot];
+        for hi in 0..h {
+            let wh = &attn_weights[hi * t * t..(hi + 1) * t * t];
+            let vslice = &vh[hi * t * vd..(hi + 1) * t * vd];
+            let head_out = gemm_attn_wv(wh, t, t, vslice, vd, vd, 0);
+            for i in 0..t {
+                out_v[i * vtot + hi * vd..i * vtot + (hi + 1) * vd]
+                    .copy_from_slice(&head_out[i * vd..(i + 1) * vd]);
+            }
+        }
+        self.out_proj.apply(&out_v, t)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ZipNonlinAttn {
+    in_proj: Linear,
+    out_proj: Linear,
+    hidden: usize,
+}
+
+impl ZipNonlinAttn {
+    fn load(ar: &mut TzfArchive<'_>, prefix: &str, dim: usize) -> Result<Self, String> {
+        let hidden = (3 * dim) / 4;
+        let in_proj = ar.take_linear(
+            &format!("{prefix}.in_proj"),
+            true,
+            Some(3 * hidden),
+            Some(dim),
+        )?;
+        let out_proj =
+            ar.take_linear(&format!("{prefix}.out_proj"), true, Some(dim), Some(hidden))?;
+        Ok(Self {
+            in_proj,
+            out_proj,
+            hidden,
+        })
+    }
+
+    fn forward(&self, x: &[f32], t: usize, head0_weights: &[f32]) -> Vec<f32> {
+        let hc = self.hidden;
+        let sxy = self.in_proj.apply(x, t);
+        let mut v = vec![0.0f32; t * hc];
+        let mut y = vec![0.0f32; t * hc];
+        for i in 0..t {
+            let row = &sxy[i * 3 * hc..(i + 1) * 3 * hc];
+            let s = &row[..hc];
+            let xr = &row[hc..2 * hc];
+            let yr = &row[2 * hc..3 * hc];
+            let vr = &mut v[i * hc..(i + 1) * hc];
+            for c in 0..hc {
+                vr[c] = xr[c] * tanh_fast(s[c]);
+            }
+            y[i * hc..(i + 1) * hc].copy_from_slice(yr);
+        }
+        drop(sxy);
+
+        let mut out = gemm_attn_wv(head0_weights, t, t, &v, hc, hc, 0);
+        for (a, &b) in out.iter_mut().zip(&y) {
+            *a *= b;
+        }
+        self.out_proj.apply(&out, t)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ZipConv {
+    in_proj: Linear,
+    causal_w: Vec<f32>,    // half_k x dim (tap-major)
+    causal_b: Vec<f32>,    // dim
+    chunk_w: Vec<f32>,     // k x dim (tap-major)
+    chunk_b: Vec<f32>,     // dim
+    chunk_scale: Vec<f32>, // 2 * dim * k ([edge][c * k + tap])
+    out_proj: Linear,
+    dim: usize,
+    kernel: usize,
+}
+
+impl ZipConv {
+    fn load(
+        ar: &mut TzfArchive<'_>,
+        prefix: &str,
+        dim: usize,
+        kernel: usize,
+    ) -> Result<Self, String> {
+        let half_k = kernel / 2 + 1;
+        let in_proj =
+            ar.take_linear(&format!("{prefix}.in_proj"), true, Some(2 * dim), Some(dim))?;
+        let cw_raw = ar.take_f32_vec(
+            &format!("{prefix}.depthwise_conv.causal_conv.weight"),
+            dim * half_k,
+        )?;
+        let causal_w = transpose_2d(&cw_raw, dim, half_k);
+        let causal_b =
+            ar.take_f32_vec(&format!("{prefix}.depthwise_conv.causal_conv.bias"), dim)?;
+        let kw_raw = ar.take_f32_vec(
+            &format!("{prefix}.depthwise_conv.chunkwise_conv.weight"),
+            dim * kernel,
+        )?;
+        let chunk_w = transpose_2d(&kw_raw, dim, kernel);
+        let chunk_b =
+            ar.take_f32_vec(&format!("{prefix}.depthwise_conv.chunkwise_conv.bias"), dim)?;
+        let chunk_scale = ar.take_f32_vec(
+            &format!("{prefix}.depthwise_conv.chunkwise_conv_scale"),
+            2 * dim * kernel,
+        )?;
+        let out_proj = ar.take_linear(&format!("{prefix}.out_proj"), true, Some(dim), Some(dim))?;
+        Ok(Self {
+            in_proj,
+            causal_w,
+            causal_b,
+            chunk_w,
+            chunk_b,
+            chunk_scale,
+            out_proj,
+            dim,
+            kernel,
+        })
+    }
+
+    fn forward(&self, x: &[f32], t: usize, chunk: usize) -> Vec<f32> {
+        let d = self.dim;
+        let k = self.kernel;
+        let left_pad = k / 2;
+        let half_k = left_pad + 1;
+
+        let xs = self.in_proj.apply(x, t);
+        let mut x_part = vec![0.0f32; t * d];
+        let mut gate = vec![0.0f32; t * d];
+        for i in 0..t {
+            let row = &xs[i * 2 * d..(i + 1) * 2 * d];
+            x_part[i * d..(i + 1) * d].copy_from_slice(&row[..d]);
+            gate[i * d..(i + 1) * d].copy_from_slice(&row[d..2 * d]);
+        }
+        drop(xs);
+        sigmoid_inplace(&mut gate);
+        for (a, &b) in x_part.iter_mut().zip(&gate) {
+            *a *= b;
+        }
+        drop(gate);
+
+        // 1. Causal depthwise conv (kernel = left_pad + 1, left padded with zeros)
+        let mut y = vec![0.0f32; t * d];
+        for i in 0..t {
+            let dst = &mut y[i * d..(i + 1) * d];
+            dst.copy_from_slice(&self.causal_b);
+            let tap_start = left_pad.saturating_sub(i);
+            for tap in tap_start..half_k {
+                let ti = i + tap - left_pad;
+                let w = &self.causal_w[tap * d..(tap + 1) * d];
+                let src = &x_part[ti * d..(ti + 1) * d];
+                for c in 0..d {
+                    dst[c] += w[c] * src[c];
+                }
+            }
+        }
+
+        // 2. Chunkwise depthwise conv with boundary correction scale
+        let cs = if chunk == 0 || chunk > t { t } else { chunk };
+        let left_edge = &self.chunk_scale[..d * k];
+        let right_edge = &self.chunk_scale[d * k..2 * d * k];
+        let mut cstart = 0usize;
+        let mut acc = vec![0.0f32; d];
+        while cstart < t {
+            let cend = (cstart + cs).min(t);
+            let clen = cs; // right-padded to full chunk_size with zeros in ChunkCausalDepthwiseConv1d
+            for pos in 0..(cend - cstart) {
+                let i = cstart + pos;
+                acc.copy_from_slice(&self.chunk_b);
+                for tap in 0..k {
+                    let rel = (pos as isize) + (tap as isize) - (left_pad as isize);
+                    if rel >= 0 && (rel as usize) < (cend - cstart) {
+                        let ti = cstart + (rel as usize);
+                        let w = &self.chunk_w[tap * d..(tap + 1) * d];
+                        let src = &x_part[ti * d..(ti + 1) * d];
+                        for c in 0..d {
+                            acc[c] += w[c] * src[c];
+                        }
+                    }
+                }
+                let dst = &mut y[i * d..(i + 1) * d];
+                let from_right = clen - 1 - pos;
+                for c in 0..d {
+                    let mut sc = 1.0f32;
+                    if pos < k {
+                        sc += left_edge[c * k + pos];
+                    }
+                    if from_right < k {
+                        sc += right_edge[c * k + (k - 1 - from_right)];
+                    }
+                    dst[c] += acc[c] * sc;
+                }
+            }
+            cstart = cend;
+        }
+
+        swoosh_r_inplace(&mut y);
+        self.out_proj.apply(&y, t)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ZipLayer {
+    attn_weights: ZipAttnWeights,
+    ff1: ZipFfn,
+    nonlin: ZipNonlinAttn,
+    attn1: ZipSelfAttn,
+    conv1: ZipConv,
+    ff2: ZipFfn,
+    bypass_mid: Vec<f32>,
+    attn2: ZipSelfAttn,
+    conv2: ZipConv,
+    ff3: ZipFfn,
+    norm: BiasNorm,
+    bypass: Vec<f32>,
+    dim: usize,
+}
+
+impl ZipLayer {
+    #[allow(clippy::too_many_arguments)]
+    fn load(
+        ar: &mut TzfArchive<'_>,
+        prefix: &str,
+        dim: usize,
+        pos_dim: usize,
+        heads: usize,
+        q_dim: usize,
+        p_dim: usize,
+        v_dim: usize,
+        kernel: usize,
+    ) -> Result<Self, String> {
+        let attn_weights = ZipAttnWeights::load(
+            ar,
+            &format!("{prefix}.self_attn_weights"),
+            dim,
+            pos_dim,
+            heads,
+            q_dim,
+            p_dim,
+        )?;
+        let ff1 = ZipFfn::load(ar, &format!("{prefix}.feed_forward1"), dim)?;
+        let nonlin = ZipNonlinAttn::load(ar, &format!("{prefix}.nonlin_attention"), dim)?;
+        let attn1 = ZipSelfAttn::load(ar, &format!("{prefix}.self_attn1"), dim, heads, v_dim)?;
+        let conv1 = ZipConv::load(ar, &format!("{prefix}.conv_module1"), dim, kernel)?;
+        let ff2 = ZipFfn::load(ar, &format!("{prefix}.feed_forward2"), dim)?;
+        let bypass_mid = ar.take_f32_vec(&format!("{prefix}.bypass_mid.bypass_scale"), dim)?;
+        let attn2 = ZipSelfAttn::load(ar, &format!("{prefix}.self_attn2"), dim, heads, v_dim)?;
+        let conv2 = ZipConv::load(ar, &format!("{prefix}.conv_module2"), dim, kernel)?;
+        let ff3 = ZipFfn::load(ar, &format!("{prefix}.feed_forward3"), dim)?;
+        let norm = BiasNorm::load(ar, &format!("{prefix}.norm"), dim)?;
+        let bypass = ar.take_f32_vec(&format!("{prefix}.bypass.bypass_scale"), dim)?;
+        Ok(Self {
+            attn_weights,
+            ff1,
+            nonlin,
+            attn1,
+            conv1,
+            ff2,
+            bypass_mid,
+            attn2,
+            conv2,
+            ff3,
+            norm,
+            bypass,
+            dim,
+        })
+    }
+
+    fn forward(
+        &self,
+        src: &mut [f32],
+        t: usize,
+        pos_emb: &[f32],
+        chunk: usize,
+        left_chunks: usize,
+    ) {
+        let d = self.dim;
+        let orig = src.to_vec();
+
+        let aw = self
+            .attn_weights
+            .forward(src, t, pos_emb, chunk, left_chunks);
+
+        let f1 = self.ff1.forward(src, t);
+        add_slice(src, &f1);
+
+        let na = self.nonlin.forward(src, t, &aw[..t * t]);
+        add_slice(src, &na);
+
+        let a1 = self.attn1.forward(src, t, &aw);
+        add_slice(src, &a1);
+
+        let c1 = self.conv1.forward(src, t, chunk);
+        add_slice(src, &c1);
+
+        let f2 = self.ff2.forward(src, t);
+        add_slice(src, &f2);
+
+        // bypass_mid: orig + (src - orig) * bypass_mid
+        for i in 0..t {
+            let srow = &mut src[i * d..(i + 1) * d];
+            let orow = &orig[i * d..(i + 1) * d];
+            for c in 0..d {
+                srow[c] = orow[c] + (srow[c] - orow[c]) * self.bypass_mid[c];
+            }
+        }
+
+        let a2 = self.attn2.forward(src, t, &aw);
+        add_slice(src, &a2);
+
+        let c2 = self.conv2.forward(src, t, chunk);
+        add_slice(src, &c2);
+
+        let f3 = self.ff3.forward(src, t);
+        add_slice(src, &f3);
+
+        self.norm.apply(src, d);
+
+        // bypass: orig + (src - orig) * bypass
+        for i in 0..t {
+            let srow = &mut src[i * d..(i + 1) * d];
+            let orow = &orig[i * d..(i + 1) * d];
+            for c in 0..d {
+                srow[c] = orow[c] + (srow[c] - orow[c]) * self.bypass[c];
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ZipStack {
+    ds: usize,
+    dim: usize,
+    downsample: Option<SimpleDownsample>,
+    layers: Vec<ZipLayer>,
+    out_combiner: Option<Vec<f32>>,
+}
+
+impl ZipStack {
+    fn forward(
+        &self,
+        x: &[f32],
+        t: usize,
+        pos_dim: usize,
+        chunk: usize,
+        left_chunks: usize,
+    ) -> Vec<f32> {
+        let d = self.dim;
+        if self.ds <= 1 {
+            let mut h = x.to_vec();
+            let pe = compact_rel_pos_encoding(t, pos_dim);
+            for lyr in &self.layers {
+                lyr.forward(&mut h, t, &pe, chunk, left_chunks);
+            }
+            return h;
+        }
+
+        let (Some(ds_mod), Some(comb)) = (&self.downsample, &self.out_combiner) else {
+            return x.to_vec();
+        };
+        let (mut h, td) = ds_mod.forward(x, t, d);
+        let c_ds = if chunk > 0 {
+            (chunk / self.ds).max(1)
+        } else {
+            0
+        };
+        let pe = compact_rel_pos_encoding(td, pos_dim);
+        for lyr in &self.layers {
+            lyr.forward(&mut h, td, &pe, c_ds, left_chunks);
+        }
+
+        // SimpleUpsample (repeat each frame `ds` times, truncate to `t`) + out_combiner BypassModule
+        let mut out = vec![0.0f32; t * d];
+        for i in 0..t {
+            let src_i = (i / self.ds).min(td.saturating_sub(1));
+            let srow = &h[src_i * d..(src_i + 1) * d];
+            let orow = &x[i * d..(i + 1) * d];
+            let drow = &mut out[i * d..(i + 1) * d];
+            for c in 0..d {
+                drow[c] = orow[c] + (srow[c] - orow[c]) * comb[c];
+            }
+        }
+        out
+    }
+}
+
+/// Complete Zipformer2 v9a acoustic encoder.
+#[derive(Debug, Clone)]
+pub struct ZipEncoder {
+    embed: ZipEmbed,
+    stacks: Vec<ZipStack>,
+    downsample_output: SimpleDownsample,
+    pos_dim: usize,
+    /// Base 50 Hz embedding dimension (`encoder_dim.0`).
+    pub d0: usize,
+    /// Output encoder feature dimension (`max(encoder_dim)`).
+    pub enc_dim: usize,
+    /// Output downsampling factor relative to 50 Hz (`2`).
+    pub out_ds: usize,
+}
+
+impl ZipEncoder {
+    /// Loads a Zipformer2 v9a encoder from a `TZF3`/`TZF4`/`TZF6`/`TZF8` archive.
+    pub fn load(ar: &mut TzfArchive<'_>) -> Result<Self, String> {
+        let n_stacks = ar.cfg_usize("n_stacks", 1, 16)?;
+        let pos_dim = ar.cfg_usize("pos_dim", 4, 512)?;
+        let out_ds = ar.cfg_usize_or("output_downsampling_factor", 2, 1, 8)?;
+        let d0 = ar.cfg_usize("encoder_dim.0", 8, 2048)?;
+        let embed = ZipEmbed::load(ar, d0)?;
+
+        let mut stacks = Vec::with_capacity(n_stacks);
+        let mut max_dim = d0;
+        for s in 0..n_stacks {
+            let ds = ar.cfg_usize(&format!("downsampling_factor.{s}"), 1, 16)?;
+            let dim = ar.cfg_usize(&format!("encoder_dim.{s}"), 8, 2048)?;
+            max_dim = max_dim.max(dim);
+            let n_layers = ar.cfg_usize(&format!("num_encoder_layers.{s}"), 1, 64)?;
+            let heads = ar.cfg_usize(&format!("num_heads.{s}"), 1, 32)?;
+            let q_dim = ar.cfg_usize(&format!("query_head_dim.{s}"), 4, 256)?;
+            let p_dim = ar.cfg_usize(&format!("pos_head_dim.{s}"), 1, 64)?;
+            let v_dim = ar.cfg_usize(&format!("value_head_dim.{s}"), 4, 256)?;
+            let kernel = ar.cfg_usize(&format!("cnn_module_kernel.{s}"), 3, 127)?;
+
+            let (downsample, layer_root, out_combiner) = if ds > 1 {
+                let dsm =
+                    SimpleDownsample::load(ar, &format!("encoder.encoders.{s}.downsample"), ds)?;
+                let comb = ar.take_f32_vec(
+                    &format!("encoder.encoders.{s}.out_combiner.bypass_scale"),
+                    dim,
+                )?;
+                (
+                    Some(dsm),
+                    format!("encoder.encoders.{s}.encoder"),
+                    Some(comb),
+                )
+            } else {
+                (None, format!("encoder.encoders.{s}"), None)
+            };
+
+            let mut layers = Vec::with_capacity(n_layers);
+            for l in 0..n_layers {
+                let pref = format!("{layer_root}.layers.{l}");
+                layers.push(ZipLayer::load(
+                    ar, &pref, dim, pos_dim, heads, q_dim, p_dim, v_dim, kernel,
+                )?);
+            }
+            stacks.push(ZipStack {
+                ds,
+                dim,
+                downsample,
+                layers,
+                out_combiner,
+            });
+        }
+
+        let downsample_output = SimpleDownsample::load(ar, "encoder.downsample_output", out_ds)?;
+        Ok(Self {
+            embed,
+            stacks,
+            downsample_output,
+            pos_dim,
+            d0,
+            enc_dim: max_dim,
+            out_ds,
+        })
+    }
+
+    /// Runs the Zipformer2 encoder on `(n_frames x 80)` log-mel features and returns
+    /// `(enc_frames, num_output_frames)`.
+    #[must_use]
+    pub fn encode(
+        &self,
+        feats: &[f32],
+        n_frames: usize,
+        lang_embed: &[f32],
+        chunk_size: usize,
+        left_context_frames: usize,
+    ) -> (Vec<f32>, usize) {
+        if n_frames < 9 {
+            return (Vec::new(), 0);
+        }
+        let (mut x, t) = self.embed.forward(feats, n_frames);
+        let d0 = self.d0;
+        if lang_embed.len() >= d0 {
+            for i in 0..t {
+                add_slice(&mut x[i * d0..(i + 1) * d0], &lang_embed[..d0]);
+            }
+        }
+
+        let left_chunks = left_context_frames
+            .checked_div(chunk_size)
+            .map_or(0, |v| v.max(1));
+
+        let mut cur_d = d0;
+        let mut outputs: Vec<(usize, Vec<f32>)> = Vec::with_capacity(self.stacks.len());
+        for st in &self.stacks {
+            let inp = convert_num_channels(&x, t, cur_d, st.dim);
+            x = st.forward(&inp, t, self.pos_dim, chunk_size, left_chunks);
+            cur_d = st.dim;
+            outputs.push((st.dim, x.clone()));
+        }
+
+        // _get_full_dim_output: concatenate channels from most recent stack that has them
+        let out_dim = self.enc_dim;
+        let mut full = vec![0.0f32; t * out_dim];
+        if let Some((last_d, last_out)) = outputs.last() {
+            for i in 0..t {
+                full[i * out_dim..i * out_dim + *last_d]
+                    .copy_from_slice(&last_out[i * *last_d..(i + 1) * *last_d]);
+            }
+            let mut filled = *last_d;
+            for (d, buf) in outputs.iter().rev().skip(1) {
+                if *d > filled {
+                    for i in 0..t {
+                        full[i * out_dim + filled..i * out_dim + *d]
+                            .copy_from_slice(&buf[i * *d + filled..(i + 1) * *d]);
+                    }
+                    filled = *d;
+                }
+            }
+        }
+
+        self.downsample_output.forward(&full, t, out_dim)
+    }
+}

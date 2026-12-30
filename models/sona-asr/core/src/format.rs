@@ -9,10 +9,17 @@ use crate::math::{Linear, Weight, f16_to_f32, f32_to_f16};
 /// Format version parsed from the 4-byte magic header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TzfVersion {
-    /// Stock TinyASR Zapformer v10 format (`b"TZF7"`).
+    /// Stock TinyASR Zipformer v9a format (`b"TZF3"`).
+    Tzf3,
+    /// Stock TinyASR Zipformer v9a + per-language decoder bias (`b"TZF4"`).
+    Tzf4,
+    /// Stock TinyASR Zipformer v9a + Chinese/Indic writing rules (`b"TZF6"`).
+    Tzf6,
+    /// Stock TinyASR Zapformer v10 / VAD format (`b"TZF7"`).
     Tzf7,
     /// Extended Sona-ASR format (`b"TZF8"`): supports `kind = 2` 4D-VQ/4D-RVQ, dynamic
-    /// `encoder_embed` channels, quantized `proj.weight`, and `tied_output_embed = 1`.
+    /// `encoder_embed` channels, quantized `proj.weight`, and `tied_output_embed = 1`
+    /// for both Zapformer v10 and Zipformer v9a architectures.
     Tzf8,
 }
 
@@ -175,9 +182,14 @@ impl<'a> TzfArchive<'a> {
         let mut r = Cursor::new(bytes);
         let magic = r.read_slice(4)?;
         let version = match magic {
+            b"TZF3" => TzfVersion::Tzf3,
+            b"TZF4" => TzfVersion::Tzf4,
+            b"TZF6" => TzfVersion::Tzf6,
             b"TZF7" => TzfVersion::Tzf7,
             b"TZF8" => TzfVersion::Tzf8,
-            _ => return Err("tzf: invalid magic (expected TZF7 or TZF8)".to_string()),
+            _ => {
+                return Err("tzf: invalid magic (expected TZF3, TZF4, TZF6, TZF7, or TZF8)".into());
+            }
         };
 
         let n_cfg = r.u32()? as usize;
@@ -850,6 +862,9 @@ impl TzfWriter {
     pub fn finish(self) -> Vec<u8> {
         let mut out = Vec::new();
         let magic = match self.version {
+            TzfVersion::Tzf3 => b"TZF3",
+            TzfVersion::Tzf4 => b"TZF4",
+            TzfVersion::Tzf6 => b"TZF6",
             TzfVersion::Tzf7 => b"TZF7",
             TzfVersion::Tzf8 => b"TZF8",
         };

@@ -11,14 +11,59 @@ pub mod format;
 pub mod math;
 pub mod transducer;
 pub mod zapformer;
+pub mod zipformer;
 
 pub use fbank::{FBANK_BINS, Fbank, SAMPLE_RATE};
 pub use format::{TzfArchive, TzfVersion, TzfWriter};
 pub use math::is_wasm_simd_enabled;
 pub use transducer::{DecodedToken, Transducer, format_bilingual_pieces};
 pub use zapformer::ZapEncoder;
+pub use zipformer::ZipEncoder;
 
 use transducer::DecoderState;
+
+#[derive(Debug, Clone)]
+enum EncoderBackend {
+    Zap(ZapEncoder),
+    Zip(ZipEncoder),
+}
+
+impl EncoderBackend {
+    fn d0(&self) -> usize {
+        match self {
+            Self::Zap(e) => e.d0,
+            Self::Zip(e) => e.d0,
+        }
+    }
+
+    fn enc_dim(&self) -> usize {
+        match self {
+            Self::Zap(e) => e.enc_dim,
+            Self::Zip(e) => e.enc_dim,
+        }
+    }
+
+    fn out_ds(&self) -> usize {
+        match self {
+            Self::Zap(e) => e.out_ds,
+            Self::Zip(e) => e.out_ds,
+        }
+    }
+
+    fn encode(
+        &self,
+        feats: &[f32],
+        n_frames: usize,
+        lang_embed: &[f32],
+        chunk_size: usize,
+        left_context_frames: usize,
+    ) -> (Vec<f32>, usize) {
+        match self {
+            Self::Zap(e) => e.encode(feats, n_frames, lang_embed, chunk_size, left_context_frames),
+            Self::Zip(e) => e.encode(feats, n_frames, lang_embed, chunk_size, left_context_frames),
+        }
+    }
+}
 
 /// Static configuration metadata extracted from a loaded `TZF7`/`TZF8` model.
 #[derive(Debug, Clone)]
@@ -136,11 +181,11 @@ pub struct AsrResult {
     pub audio_sec: f32,
 }
 
-/// Loaded pure-Rust Zapformer v10 + TDT ASR engine.
+/// Loaded pure-Rust Zapformer v10 / Zipformer v9a + TDT ASR engine.
 #[derive(Debug, Clone)]
 pub struct SonaAsrEngine {
     fbank: Fbank,
-    encoder: ZapEncoder,
+    encoder: EncoderBackend,
     transducer: Transducer,
     lang_embed: Vec<Vec<f32>>,
     pieces: Vec<String>,
@@ -148,7 +193,7 @@ pub struct SonaAsrEngine {
 }
 
 impl SonaAsrEngine {
-    /// Parses a `TZF7` or `TZF8` model binary and initializes the ASR engine.
+    /// Parses a `TZF3`/`TZF4`/`TZF6`/`TZF7`/`TZF8` model binary and initializes the ASR engine.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         let mut ar = TzfArchive::parse(bytes)?;
         let left_context = ar.cfg_usize_or("left_context", 128, 0, 1024)?;
@@ -156,37 +201,45 @@ impl SonaAsrEngine {
         let is_zap = ar.text.get("arch").map(String::as_str) == Some("zapformer")
             || ar.cfg.get("arch") == Some(&1)
             || ar.has_tensor("encoder.out_norm.scale");
-        if !is_zap {
-            return Err("sona-asr: only Zapformer v10 archives are supported".to_string());
-        }
+        let encoder = if is_zap {
+            EncoderBackend::Zap(ZapEncoder::load(&mut ar)?)
+        } else if ar.has_tensor("encoder.downsample_output.bias") {
+            EncoderBackend::Zip(ZipEncoder::load(&mut ar)?)
+        } else {
+            return Err(
+                "sona-asr: unsupported archive (expected Zapformer v10 or Zipformer v9a)".into(),
+            );
+        };
 
-        let encoder = ZapEncoder::load(&mut ar)?;
+        let d0 = encoder.d0();
+        let enc_dim = encoder.enc_dim();
+        let out_ds = encoder.out_ds();
         let n_langs = ar.cfg_usize_or("n_langs", 1, 1, 256)?;
         let lang_embed = if ar.has_tensor("lang_embed.weight") {
             let le = ar.take_f32("lang_embed.weight")?.1;
-            if le.len() < n_langs * encoder.d0 {
+            if le.len() < n_langs * d0 {
                 return Err("sona-asr: lang_embed.weight too small".to_string());
             }
             (0..n_langs)
-                .map(|k| le[k * encoder.d0..(k + 1) * encoder.d0].to_vec())
+                .map(|k| le[k * d0..(k + 1) * d0].to_vec())
                 .collect()
         } else {
-            vec![vec![0.0f32; encoder.d0]; n_langs]
+            vec![vec![0.0f32; d0]; n_langs]
         };
 
-        let transducer = Transducer::load(&mut ar, encoder.enc_dim)?;
+        let transducer = Transducer::load(&mut ar, enc_dim)?;
         let languages: Vec<String> = transducer.langs.iter().map(|l| l.code.clone()).collect();
         let config = AsrConfig {
             version: ar.version,
             sample_rate: SAMPLE_RATE,
-            d0: encoder.d0,
-            enc_dim: encoder.enc_dim,
+            d0,
+            enc_dim,
             dec_dim: transducer.dec_dim,
             vocab_size: transducer.vocab_size,
             chunk_frames: chunk,
             left_context_frames: left_context,
             context_size: transducer.context,
-            output_downsampling_factor: encoder.out_ds,
+            output_downsampling_factor: out_ds,
             has_tdt: transducer.has_tdt(),
             tied_output_embed: transducer.tied_output_embed,
             languages,
@@ -447,13 +500,13 @@ impl<'e> AsrStream<'e> {
             self.chunk,
             self.left,
         );
-        let out_ds = self.engine.encoder.out_ds;
+        let out_ds = self.engine.encoder.out_ds();
         let out_step = (self.chunk / out_ds).max(1);
         let take = out_step.min(te);
         if take == 0 {
             return Vec::new();
         }
-        let enc_dim = self.engine.encoder.enc_dim;
+        let enc_dim = self.engine.encoder.enc_dim();
         let off = (te - take) * enc_dim;
         let slice = &enc[off..te * enc_dim];
         let frame0 = (self.chunks * out_step) as u32;
@@ -638,6 +691,9 @@ mod wasm_api {
         pub fn model_info_json(&self) -> String {
             let c = &self.inner.config;
             let ver = match c.version {
+                TzfVersion::Tzf3 => "TZF3",
+                TzfVersion::Tzf4 => "TZF4",
+                TzfVersion::Tzf6 => "TZF6",
                 TzfVersion::Tzf7 => "TZF7",
                 TzfVersion::Tzf8 => "TZF8",
             };
@@ -795,11 +851,11 @@ mod wasm_api {
                     self.stream.chunk,
                     self.stream.left,
                 );
-                let out_ds = self.inner.encoder.out_ds;
+                let out_ds = self.inner.encoder.out_ds();
                 let out_step = (self.stream.chunk / out_ds).max(1);
                 let take = out_step.min(te);
                 if take > 0 {
-                    let enc_dim = self.inner.encoder.enc_dim;
+                    let enc_dim = self.inner.encoder.enc_dim();
                     let off = (te - take) * enc_dim;
                     let slice = &enc[off..te * enc_dim];
                     let frame0 = (self.stream.chunks * out_step) as u32;

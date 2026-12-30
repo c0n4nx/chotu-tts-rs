@@ -31,6 +31,37 @@ struct DecConv2 {
 }
 
 #[derive(Debug, Clone)]
+struct DecLstm {
+    hidden: usize,
+    w_ih: Weight,   // (4 * hidden) x dec_dim
+    w_hh: Weight,   // (4 * hidden) x hidden
+    b_ih: Vec<f32>, // 4 * hidden
+    b_hh: Vec<f32>, // 4 * hidden
+    proj: Linear,   // dec_dim x hidden (no bias)
+    gate: f32,
+}
+
+impl DecLstm {
+    fn step(&self, emb_row: &[f32], h: &mut [f32], c: &mut [f32]) {
+        let hs = self.hidden;
+        let mut g_ih = vec![0.0f32; 4 * hs];
+        let mut g_hh = vec![0.0f32; 4 * hs];
+        self.w_ih
+            .apply_into(emb_row, 1, Some(&self.b_ih), &mut g_ih);
+        self.w_hh.apply_into(h, 1, Some(&self.b_hh), &mut g_hh);
+        for j in 0..hs {
+            let i_gate = sigmoid(g_ih[j] + g_hh[j]);
+            let f_gate = sigmoid(g_ih[hs + j] + g_hh[hs + j]);
+            let g_gate = tanh_fast(g_ih[2 * hs + j] + g_hh[2 * hs + j]);
+            let o_gate = sigmoid(g_ih[3 * hs + j] + g_hh[3 * hs + j]);
+            let nc = f_gate * c[j] + i_gate * g_gate;
+            c[j] = nc;
+            h[j] = o_gate * tanh_fast(nc);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 enum OutputHead {
     /// Dedicated output projection matrix (`vocab x jdim`, possibly filtered per language).
     Separate {
@@ -59,6 +90,8 @@ pub struct Transducer {
     dec_conv: Vec<f32>,
     /// Optional second gated depthwise+SwiGLU conv stage (`dec_conv2_k > 1`).
     dec_conv2: Option<DecConv2>,
+    /// Optional Zipformer v7/v9a recurrent LSTM branch (`decoder.lstm.*`).
+    dec_lstm: Option<DecLstm>,
     /// Optional per-language decoder bias vectors (`n_langs x dec_dim`).
     lang_dec: Vec<Vec<f32>>,
     /// Joiner encoder projection (`enc_dim -> jdim`).
@@ -86,7 +119,9 @@ pub struct Transducer {
 /// Stateful decoder context carried across frames and streaming chunks.
 #[derive(Debug, Clone)]
 pub struct DecoderState {
-    ctx: Vec<u32>,
+    ctx: Vec<i32>,
+    lstm_h: Vec<f32>,
+    lstm_c: Vec<f32>,
     out: Vec<f32>,
     lang: usize,
     skip: usize,
@@ -171,6 +206,36 @@ impl Transducer {
                 dw_b,
                 lin_in,
                 lin_out,
+                gate,
+            })
+        } else {
+            None
+        };
+
+        let dec_lstm = if ar.has_tensor("decoder.lstm.weight_ih_l0") {
+            let ih_shape = ar
+                .tensor_shape("decoder.lstm.weight_ih_l0")
+                .ok_or_else(|| "transducer: missing decoder.lstm.weight_ih_l0".to_string())?
+                .to_vec();
+            let hidden = ih_shape.first().copied().unwrap_or(0) / 4;
+            if hidden == 0 {
+                return Err("transducer: invalid decoder.lstm.weight_ih_l0 shape".to_string());
+            }
+            let w_ih =
+                ar.take_weight("decoder.lstm.weight_ih_l0", Some(4 * hidden), Some(dec_dim))?;
+            let w_hh =
+                ar.take_weight("decoder.lstm.weight_hh_l0", Some(4 * hidden), Some(hidden))?;
+            let b_ih = ar.take_f32_vec("decoder.lstm.bias_ih_l0", 4 * hidden)?;
+            let b_hh = ar.take_f32_vec("decoder.lstm.bias_hh_l0", 4 * hidden)?;
+            let proj = ar.take_linear("decoder.lstm_proj", false, Some(dec_dim), Some(hidden))?;
+            let gate = ar.take_scalar("decoder.lstm_gate_m.g")?;
+            Some(DecLstm {
+                hidden,
+                w_ih,
+                w_hh,
+                b_ih,
+                b_hh,
+                proj,
                 gate,
             })
         } else {
@@ -293,6 +358,7 @@ impl Transducer {
             dec_emb,
             dec_conv,
             dec_conv2,
+            dec_lstm,
             lang_dec,
             enc_proj,
             dec_proj,
@@ -313,14 +379,31 @@ impl Transducer {
         self.dur_proj.is_some()
     }
 
-    /// Creates a fresh decoder state initialized with `context` blank tokens.
+    /// Creates a fresh decoder state initialized with `context` blank tokens (or `-1` left pad +
+    /// initial LSTM step on blank `0` for Zipformer v9a LSTM decoders).
     #[must_use]
     pub fn new_state(&self, lang: usize) -> DecoderState {
         let lang_idx = lang.min(self.lang_ids.len().saturating_sub(1));
-        let ctx = vec![0u32; self.context];
-        let out = self.decoder_out(&ctx, lang_idx);
+        let (ctx, mut lstm_h, mut lstm_c) = if let Some(lstm) = &self.dec_lstm {
+            let mut c = vec![-1i32; self.context];
+            if let Some(last) = c.last_mut() {
+                *last = 0;
+            }
+            let mut h = vec![0.0f32; lstm.hidden];
+            let mut cell = vec![0.0f32; lstm.hidden];
+            let mut e0 = vec![0.0f32; self.dec_dim];
+            self.dec_emb.decode_row_into(0, &mut e0);
+            lstm.step(&e0, &mut h, &mut cell);
+            (c, h, cell)
+        } else {
+            (vec![0i32; self.context], Vec::new(), Vec::new())
+        };
+        let out = self.decoder_out(&ctx, &lstm_h, lang_idx);
+        let _ = (&mut lstm_h, &mut lstm_c);
         DecoderState {
             ctx,
+            lstm_h,
+            lstm_c,
             out,
             lang: lang_idx,
             skip: 0,
@@ -328,16 +411,18 @@ impl Transducer {
         }
     }
 
-    fn decoder_conv2_pre(&self, ctx: &[u32], c2: &DecConv2, dw: &mut [f32], last_h1: &mut [f32]) {
+    fn decoder_conv2_pre(&self, ctx: &[i32], c2: &DecConv2, dw: &mut [f32], last_h1: &mut [f32]) {
         let d = self.dec_dim;
         let c = self.context;
         let k2 = c2.k2;
         let k1 = c + 1 - k2;
         let mut rows = vec![0.0f32; c * d];
         for (idx, &tok) in ctx[ctx.len() - c..].iter().enumerate() {
-            let r = (tok as usize).min(self.dec_emb.rows() - 1);
-            self.dec_emb
-                .decode_row_into(r, &mut rows[idx * d..(idx + 1) * d]);
+            if tok >= 0 {
+                let r = (tok as usize).min(self.dec_emb.rows() - 1);
+                self.dec_emb
+                    .decode_row_into(r, &mut rows[idx * d..(idx + 1) * d]);
+            }
         }
         let mut h1 = vec![0.0f32; k2 * d];
         for t in 0..k2 {
@@ -363,7 +448,7 @@ impl Transducer {
         last_h1.copy_from_slice(&h1[(k2 - 1) * d..k2 * d]);
     }
 
-    fn decoder_y(&self, ctx: &[u32]) -> Vec<f32> {
+    fn decoder_y(&self, ctx: &[i32]) -> Vec<f32> {
         let d = self.dec_dim;
         let c = self.context;
         if let Some(c2) = &self.dec_conv2 {
@@ -386,9 +471,11 @@ impl Transducer {
 
         let mut rows = vec![0.0f32; c * d];
         for (idx, &tok) in ctx[ctx.len() - c..].iter().enumerate() {
-            let r = (tok as usize).min(self.dec_emb.rows() - 1);
-            self.dec_emb
-                .decode_row_into(r, &mut rows[idx * d..(idx + 1) * d]);
+            if tok >= 0 {
+                let r = (tok as usize).min(self.dec_emb.rows() - 1);
+                self.dec_emb
+                    .decode_row_into(r, &mut rows[idx * d..(idx + 1) * d]);
+            }
         }
         let mut y = vec![0.0f32; d];
         for o in 0..d {
@@ -404,8 +491,16 @@ impl Transducer {
         y
     }
 
-    fn decoder_out(&self, ctx: &[u32], lang: usize) -> Vec<f32> {
+    fn decoder_out(&self, ctx: &[i32], lstm_h: &[f32], lang: usize) -> Vec<f32> {
         let mut y = self.decoder_y(ctx);
+        if let Some(lstm) = &self.dec_lstm
+            && lstm_h.len() == lstm.hidden
+        {
+            let lp = lstm.proj.apply(lstm_h, 1);
+            for (a, &b) in y.iter_mut().zip(&lp) {
+                *a += lstm.gate * b;
+            }
+        }
         if let Some(lv) = self.lang_dec.get(lang) {
             for (a, &b) in y.iter_mut().zip(lv) {
                 *a += b;
@@ -415,8 +510,14 @@ impl Transducer {
     }
 
     fn advance(&self, dec: &mut DecoderState, id: u32) {
-        dec.ctx.push(id);
-        dec.out = self.decoder_out(&dec.ctx, dec.lang);
+        dec.ctx.push(id as i32);
+        if let Some(lstm) = &self.dec_lstm {
+            let r = (id as usize).min(self.dec_emb.rows() - 1);
+            let mut emb = vec![0.0f32; self.dec_dim];
+            self.dec_emb.decode_row_into(r, &mut emb);
+            lstm.step(&emb, &mut dec.lstm_h, &mut dec.lstm_c);
+        }
+        dec.out = self.decoder_out(&dec.ctx, &dec.lstm_h, dec.lang);
     }
 
     fn advance_batch(&self, decs: &mut [&mut DecoderState], ids: &[u32]) {
@@ -429,7 +530,7 @@ impl Transducer {
             let mut dws = vec![0.0f32; n * d];
             let mut last_h1s = vec![0.0f32; n * d];
             for (b, (dec, &id)) in decs.iter_mut().zip(ids).enumerate() {
-                dec.ctx.push(id);
+                dec.ctx.push(id as i32);
                 self.decoder_conv2_pre(
                     &dec.ctx,
                     c2,
@@ -456,11 +557,25 @@ impl Transducer {
         } else {
             let mut ys = Vec::with_capacity(n * d);
             for (dec, &id) in decs.iter_mut().zip(ids) {
-                dec.ctx.push(id);
+                dec.ctx.push(id as i32);
                 ys.extend(self.decoder_y(&dec.ctx));
             }
             ys
         };
+
+        if let Some(lstm) = &self.dec_lstm {
+            let mut emb = vec![0.0f32; d];
+            for (b, (dec, &id)) in decs.iter_mut().zip(ids).enumerate() {
+                let r = (id as usize).min(self.dec_emb.rows() - 1);
+                self.dec_emb.decode_row_into(r, &mut emb);
+                lstm.step(&emb, &mut dec.lstm_h, &mut dec.lstm_c);
+                let lp = lstm.proj.apply(&dec.lstm_h, 1);
+                let dst = &mut ys[b * d..(b + 1) * d];
+                for (a, &v) in dst.iter_mut().zip(&lp) {
+                    *a += lstm.gate * v;
+                }
+            }
+        }
 
         if !self.lang_dec.is_empty() {
             for (b, dec) in decs.iter().enumerate() {
@@ -533,7 +648,7 @@ impl Transducer {
         let lang_idx = lang.min(self.lang_ids.len().saturating_sub(1));
         if dec.lang != lang_idx {
             dec.lang = lang_idx;
-            dec.out = self.decoder_out(&dec.ctx, lang_idx);
+            dec.out = self.decoder_out(&dec.ctx, &dec.lstm_h, lang_idx);
         }
         if let Some(dur) = &self.dur_proj {
             return self.greedy_tdt(dur, enc, t, lang_idx, dec, frame0);
