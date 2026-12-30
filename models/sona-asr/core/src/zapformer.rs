@@ -5,8 +5,8 @@
 use crate::fbank::FBANK_BINS;
 use crate::format::TzfArchive;
 use crate::math::{
-    Linear, Weight, exp_f64, gemm_attn_qk, gemm_attn_wv, gemm_nt_f32, ln_f64, sigmoid_inplace,
-    silu_inplace, sin_cos_f64, softmax_inplace, sum_sq, swash_inplace,
+    Linear, Weight, add_slice_f32, exp_f64, fma_slice_f32, gemm_attn_qk, gemm_attn_wv, gemm_nt_f32,
+    ln_f64, sigmoid_inplace, silu_inplace, sin_cos_f64, softmax_inplace, sum_sq, swash_inplace,
 };
 
 const FW: usize = 19; // frequency width after the 3 front-end 3x3 convolutions on 80 mel bins
@@ -14,9 +14,7 @@ const NUM_FREQS: usize = 64;
 
 #[inline]
 fn add_slice(dst: &mut [f32], src: &[f32]) {
-    for (a, &b) in dst.iter_mut().zip(src) {
-        *a += b;
-    }
+    add_slice_f32(dst, src);
 }
 
 fn transpose_2d(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
@@ -249,9 +247,7 @@ impl ZapEmbed {
                         let ff = f + df - 3;
                         let w_tap = &self.dw_w[(dt * 7 + df) * c3..(dt * 7 + df + 1) * c3];
                         let x_tap = &rows[row_t + ff * c3..row_t + (ff + 1) * c3];
-                        for c in 0..c3 {
-                            dst[c] += w_tap[c] * x_tap[c];
-                        }
+                        fma_slice_f32(dst, w_tap, x_tap);
                     }
                 }
             }

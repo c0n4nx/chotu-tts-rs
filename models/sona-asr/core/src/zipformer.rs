@@ -5,17 +5,16 @@
 use crate::fbank::FBANK_BINS;
 use crate::format::TzfArchive;
 use crate::math::{
-    Linear, atan_f64, exp_fast, gemm_attn_qk, gemm_attn_wv, ln_f64, sigmoid_inplace, sin_cos_f64,
-    softmax_inplace, swoosh_l_inplace, swoosh_r_inplace, tanh_fast,
+    Linear, add_slice_f32, atan_f64, axpy_f32, bypass_inplace_f32, exp_fast, fma_slice_f32,
+    gemm_attn_wv, gemm_nt_f32_into, ln_f64, scale_slice_f32, sigmoid_inplace, sin_cos_f64,
+    softmax_inplace, sum_sq_diff_f32, swoosh_l_inplace, swoosh_r_inplace, tanh_fast,
 };
 
 const FW: usize = 19; // frequency width after the 3 front-end 3x3 convolutions on 80 mel bins
 
 #[inline]
 fn add_slice(dst: &mut [f32], src: &[f32]) {
-    for (a, &b) in dst.iter_mut().zip(src) {
-        *a += b;
-    }
+    add_slice_f32(dst, src);
 }
 
 fn transpose_2d(x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
@@ -61,15 +60,9 @@ impl BiasNorm {
     fn apply(&self, x: &mut [f32], d: usize) {
         let inv_d = 1.0 / (d as f32);
         for row in x.chunks_exact_mut(d) {
-            let mut sq = 0.0f32;
-            for (v, &b) in row.iter().zip(&self.bias) {
-                let diff = *v - b;
-                sq += diff * diff;
-            }
+            let sq = sum_sq_diff_f32(row, &self.bias);
             let mult = self.scale / (sq * inv_d).max(1e-12).sqrt();
-            for v in row.iter_mut() {
-                *v *= mult;
-            }
+            scale_slice_f32(row, mult);
         }
     }
 }
@@ -101,9 +94,7 @@ impl SimpleDownsample {
             for (k, &w) in self.weights.iter().enumerate().take(ds) {
                 let src_t = (i * ds + k).min(t - 1);
                 let src = &x[src_t * d..(src_t + 1) * d];
-                for c in 0..d {
-                    dst[c] += w * src[c];
-                }
+                axpy_f32(dst, src, w);
             }
         }
         (y, td)
@@ -199,25 +190,38 @@ impl ZipEmbed {
             .first()
             .ok_or_else(|| "zipformer: invalid conv.7 shape".to_string())?;
 
-        let c0 = ar.take_linear("encoder_embed.conv.0", true, Some(c0_ch), Some(9))?;
-        let c1 = ar.take_linear("encoder_embed.conv.4", true, Some(c1_ch), Some(c0_ch * 9))?;
-        let c2 = ar.take_linear("encoder_embed.conv.7", true, Some(c2_ch), Some(c1_ch * 9))?;
+        let mut c0 = ar.take_linear("encoder_embed.conv.0", true, Some(c0_ch), Some(9))?;
+        let mut c1 = ar.take_linear("encoder_embed.conv.4", true, Some(c1_ch), Some(c0_ch * 9))?;
+        let mut c2 = ar.take_linear("encoder_embed.conv.7", true, Some(c2_ch), Some(c1_ch * 9))?;
 
         let dw_raw = ar.take_f32_vec("encoder_embed.convnext.depthwise_conv.weight", c2_ch * 49)?;
         let dw_w = transpose_2d(&dw_raw, c2_ch, 49);
         let dw_b = ar.take_f32_vec("encoder_embed.convnext.depthwise_conv.bias", c2_ch)?;
-        let pw1 = ar.take_linear(
+        let mut pw1 = ar.take_linear(
             "encoder_embed.convnext.pointwise_conv1",
             true,
             None,
             Some(c2_ch),
         )?;
-        let pw2 = ar.take_linear(
+        let mut pw2 = ar.take_linear(
             "encoder_embed.convnext.pointwise_conv2",
             true,
             Some(c2_ch),
             Some(pw1.out_dim()),
         )?;
+        // Pre-unpack tiny front-end conv weights (~0.5 MiB total) so T_BLOCK=64 L2-tiled dense
+        // SIMD runs at full bandwidth across 4k-35k feature pixels.
+        for lin in [&mut c0, &mut c1, &mut c2, &mut pw1, &mut pw2] {
+            if lin.out_dim() * lin.in_dim() <= 100_000 {
+                let dummy = crate::math::Weight::F32 {
+                    data: Vec::new(),
+                    rows: 0,
+                    cols: 0,
+                };
+                let w = core::mem::replace(&mut lin.w, dummy);
+                lin.w = w.into_dense_f32();
+            }
+        }
         let out = ar.take_linear("encoder_embed.out", true, Some(d0), Some(FW * c2_ch))?;
         let out_norm = BiasNorm::load(ar, "encoder_embed.out_norm", d0)?;
 
@@ -260,9 +264,7 @@ impl ZipEmbed {
                         let ff = f + df - 3;
                         let w_tap = &self.dw_w[(dt * 7 + df) * c3..(dt * 7 + df + 1) * c3];
                         let x_tap = &rows[row_t + ff * c3..row_t + (ff + 1) * c3];
-                        for c in 0..c3 {
-                            dst[c] += w_tap[c] * x_tap[c];
-                        }
+                        fma_slice_f32(dst, w_tap, x_tap);
                     }
                 }
             }
@@ -446,25 +448,13 @@ impl ZipAttnWeights {
         for hi in 0..h {
             let qh = &q[hi * t * qd..(hi + 1) * t * qd];
             let kh = &k[hi * t * qd..(hi + 1) * t * qd];
-            let qk = gemm_attn_qk(qh, t, kh, t, qd, qd, 0);
             let sh = &mut scores[hi * t * t..(hi + 1) * t * t];
-            sh.copy_from_slice(&qk);
+            gemm_nt_f32_into(qh, t, qd, kh, t, sh);
 
-            // (t x pd) @ (n_lags x pd)^T -> (t x n_lags)
+            // (t x pd) @ (n_lags x pd)^T -> (t x n_lags) using 4x4 SIMD GEMM
             let ph = &p[hi * t * pd..(hi + 1) * t * pd];
             let rph = &pos_h[hi * n_lags * pd..(hi + 1) * n_lags * pd];
-            for i in 0..t {
-                let pi = &ph[i * pd..(i + 1) * pd];
-                let dst = &mut pos_all[i * n_lags..(i + 1) * n_lags];
-                for lag in 0..n_lags {
-                    let rl = &rph[lag * pd..(lag + 1) * pd];
-                    let mut acc = 0.0f32;
-                    for d in 0..pd {
-                        acc += pi[d] * rl[d];
-                    }
-                    dst[lag] = acc;
-                }
-            }
+            gemm_nt_f32_into(ph, t, pd, rph, n_lags, &mut pos_all);
 
             // Gather lag = (t - 1) - i + j (exact parity with as_strided in zipformer.py)
             for i in 0..t {
@@ -615,7 +605,8 @@ struct ZipConv {
     causal_b: Vec<f32>,    // dim
     chunk_w: Vec<f32>,     // k x dim (tap-major)
     chunk_b: Vec<f32>,     // dim
-    chunk_scale: Vec<f32>, // 2 * dim * k ([edge][c * k + tap])
+    left_scale: Vec<f32>,  // k x dim (tap-major)
+    right_scale: Vec<f32>, // k x dim (tap-major)
     out_proj: Linear,
     dim: usize,
     kernel: usize,
@@ -649,6 +640,8 @@ impl ZipConv {
             &format!("{prefix}.depthwise_conv.chunkwise_conv_scale"),
             2 * dim * kernel,
         )?;
+        let left_scale = transpose_2d(&chunk_scale[..dim * kernel], dim, kernel);
+        let right_scale = transpose_2d(&chunk_scale[dim * kernel..2 * dim * kernel], dim, kernel);
         let out_proj = ar.take_linear(&format!("{prefix}.out_proj"), true, Some(dim), Some(dim))?;
         Ok(Self {
             in_proj,
@@ -656,7 +649,8 @@ impl ZipConv {
             causal_b,
             chunk_w,
             chunk_b,
-            chunk_scale,
+            left_scale,
+            right_scale,
             out_proj,
             dim,
             kernel,
@@ -694,46 +688,50 @@ impl ZipConv {
                 let ti = i + tap - left_pad;
                 let w = &self.causal_w[tap * d..(tap + 1) * d];
                 let src = &x_part[ti * d..(ti + 1) * d];
-                for c in 0..d {
-                    dst[c] += w[c] * src[c];
-                }
+                fma_slice_f32(dst, w, src);
             }
         }
 
         // 2. Chunkwise depthwise conv with boundary correction scale
         let cs = if chunk == 0 || chunk > t { t } else { chunk };
-        let left_edge = &self.chunk_scale[..d * k];
-        let right_edge = &self.chunk_scale[d * k..2 * d * k];
         let mut cstart = 0usize;
         let mut acc = vec![0.0f32; d];
         while cstart < t {
             let cend = (cstart + cs).min(t);
             let clen = cs; // right-padded to full chunk_size with zeros in ChunkCausalDepthwiseConv1d
-            for pos in 0..(cend - cstart) {
+            let valid_len = cend - cstart;
+            for pos in 0..valid_len {
                 let i = cstart + pos;
                 acc.copy_from_slice(&self.chunk_b);
-                for tap in 0..k {
-                    let rel = (pos as isize) + (tap as isize) - (left_pad as isize);
-                    if rel >= 0 && (rel as usize) < (cend - cstart) {
-                        let ti = cstart + (rel as usize);
-                        let w = &self.chunk_w[tap * d..(tap + 1) * d];
-                        let src = &x_part[ti * d..(ti + 1) * d];
-                        for c in 0..d {
-                            acc[c] += w[c] * src[c];
-                        }
-                    }
+                let tap_lo = left_pad.saturating_sub(pos);
+                let tap_hi = k.min(valid_len + left_pad - pos);
+                for tap in tap_lo..tap_hi {
+                    let ti = cstart + pos + tap - left_pad;
+                    let w = &self.chunk_w[tap * d..(tap + 1) * d];
+                    let src = &x_part[ti * d..(ti + 1) * d];
+                    fma_slice_f32(&mut acc, w, src);
                 }
                 let dst = &mut y[i * d..(i + 1) * d];
                 let from_right = clen - 1 - pos;
-                for c in 0..d {
-                    let mut sc = 1.0f32;
-                    if pos < k {
-                        sc += left_edge[c * k + pos];
+                match (pos < k, from_right < k) {
+                    (false, false) => add_slice_f32(dst, &acc),
+                    (true, false) => {
+                        let le = &self.left_scale[pos * d..(pos + 1) * d];
+                        add_slice_f32(dst, &acc);
+                        fma_slice_f32(dst, &acc, le);
                     }
-                    if from_right < k {
-                        sc += right_edge[c * k + (k - 1 - from_right)];
+                    (false, true) => {
+                        let re = &self.right_scale[(k - 1 - from_right) * d..(k - from_right) * d];
+                        add_slice_f32(dst, &acc);
+                        fma_slice_f32(dst, &acc, re);
                     }
-                    dst[c] += acc[c] * sc;
+                    (true, true) => {
+                        let le = &self.left_scale[pos * d..(pos + 1) * d];
+                        let re = &self.right_scale[(k - 1 - from_right) * d..(k - from_right) * d];
+                        for c in 0..d {
+                            dst[c] += acc[c] * (1.0 + le[c] + re[c]);
+                        }
+                    }
                 }
             }
             cstart = cend;
@@ -843,11 +841,11 @@ impl ZipLayer {
 
         // bypass_mid: orig + (src - orig) * bypass_mid
         for i in 0..t {
-            let srow = &mut src[i * d..(i + 1) * d];
-            let orow = &orig[i * d..(i + 1) * d];
-            for c in 0..d {
-                srow[c] = orow[c] + (srow[c] - orow[c]) * self.bypass_mid[c];
-            }
+            bypass_inplace_f32(
+                &mut src[i * d..(i + 1) * d],
+                &orig[i * d..(i + 1) * d],
+                &self.bypass_mid,
+            );
         }
 
         let a2 = self.attn2.forward(src, t, &aw);
@@ -863,11 +861,11 @@ impl ZipLayer {
 
         // bypass: orig + (src - orig) * bypass
         for i in 0..t {
-            let srow = &mut src[i * d..(i + 1) * d];
-            let orow = &orig[i * d..(i + 1) * d];
-            for c in 0..d {
-                srow[c] = orow[c] + (srow[c] - orow[c]) * self.bypass[c];
-            }
+            bypass_inplace_f32(
+                &mut src[i * d..(i + 1) * d],
+                &orig[i * d..(i + 1) * d],
+                &self.bypass,
+            );
         }
     }
 }

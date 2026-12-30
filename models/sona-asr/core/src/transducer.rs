@@ -4,7 +4,9 @@
 use std::collections::BTreeSet;
 
 use crate::format::TzfArchive;
-use crate::math::{Linear, Weight, exp_fast, ln_fast, log_sum_exp, sigmoid, tanh_fast};
+use crate::math::{
+    Linear, Weight, exp_fast, ln_fast, log_sum_exp, sigmoid, tanh_add_f32, tanh_fast,
+};
 
 const TDT_MAX_SYM: usize = 5;
 const RNNT_MAX_SYM: usize = 3;
@@ -100,8 +102,9 @@ pub struct Transducer {
     dec_proj: Linear,
     /// Output projection (`jdim -> vocab`, separate or tied to `dec_emb`).
     out_head: OutputHead,
-    /// Per-language allowed token IDs (blank `0` is always at index 0) and optional filtered bias.
-    lang_ids: Vec<(Vec<u32>, Option<Vec<f32>>)>,
+    /// Per-language allowed token IDs (blank `0` at index 0), optional filtered bias, and
+    /// precomputed `is_full` flag (`ids == 0..vocab_size`).
+    lang_ids: Vec<(Vec<u32>, Option<Vec<f32>>, bool)>,
     /// Optional TDT duration prediction linear (`jdim -> n_durs`).
     dur_proj: Option<Linear>,
     /// Decoder hidden dimension.
@@ -334,13 +337,15 @@ impl Transducer {
                 let sub_bias = full_bias
                     .as_ref()
                     .map(|fb| ids.iter().map(|&id| fb[id as usize]).collect());
-                lang_ids.push((ids, sub_bias));
+                let is_full = ids.len() == vocab_size
+                    && ids.iter().enumerate().all(|(i, &id)| id as usize == i);
+                lang_ids.push((ids, sub_bias, is_full));
             }
         } else {
             // Unified bilingual vocabulary: all tokens 0..vocab_size available for every language
             let ids: Vec<u32> = (0..(vocab_size as u32)).collect();
             for _ in 0..n_langs {
-                lang_ids.push((ids.clone(), full_bias.clone()));
+                lang_ids.push((ids.clone(), full_bias.clone(), true));
             }
         }
 
@@ -595,28 +600,30 @@ impl Transducer {
         }
     }
 
-    fn apply_output(&self, h: &[f32], t: usize, lang: usize) -> Vec<f32> {
-        let (ids, sub_bias) = &self.lang_ids[lang];
-        let is_full =
-            ids.len() == self.vocab_size && ids.iter().enumerate().all(|(i, &id)| id as usize == i);
-        let mut out = vec![0.0f32; t * ids.len()];
+    fn apply_output_into(&self, h: &[f32], t: usize, lang: usize, out: &mut [f32]) {
+        let (ids, sub_bias, is_full) = &self.lang_ids[lang];
         match &self.out_head {
             OutputHead::Separate { weight, bias } => {
-                if is_full {
-                    weight.apply_into(h, t, bias.as_deref(), &mut out);
+                if *is_full {
+                    weight.apply_into(h, t, bias.as_deref(), out);
                 } else {
-                    weight.apply_subset_into(h, t, ids, sub_bias.as_deref(), &mut out);
+                    weight.apply_subset_into(h, t, ids, sub_bias.as_deref(), out);
                 }
             }
             OutputHead::Tied { bias } => {
-                if is_full {
-                    self.dec_emb.apply_into(h, t, bias.as_deref(), &mut out);
+                if *is_full {
+                    self.dec_emb.apply_into(h, t, bias.as_deref(), out);
                 } else {
                     self.dec_emb
-                        .apply_subset_into(h, t, ids, sub_bias.as_deref(), &mut out);
+                        .apply_subset_into(h, t, ids, sub_bias.as_deref(), out);
                 }
             }
         }
+    }
+
+    fn apply_output(&self, h: &[f32], t: usize, lang: usize) -> Vec<f32> {
+        let mut out = vec![0.0f32; t * self.lang_ids[lang].0.len()];
+        self.apply_output_into(h, t, lang, &mut out);
         out
     }
 
@@ -656,6 +663,9 @@ impl Transducer {
         self.greedy_rnnt(enc, t, lang_idx, dec, frame0)
     }
 
+    /// Exact adaptive speculative batched greedy RNN-T decoding: during consecutive blank runs,
+    /// `dec.out` is invariant, so we speculate `4..8` frames in one `4x4` SIMD GEMM pass and
+    /// immediately discard tail speculations on any non-blank emission (100% bit-exact parity).
     fn greedy_rnnt(
         &self,
         enc: &[f32],
@@ -664,30 +674,81 @@ impl Transducer {
         dec: &mut DecoderState,
         frame0: u32,
     ) -> Vec<DecodedToken> {
+        const MAX_SPEC: usize = 8;
         let ep = self.enc_proj.apply(enc, t);
         let jd = self.enc_proj.out_dim();
         let ids = &self.lang_ids[lang].0;
+        let vn = ids.len();
         let mut toks = Vec::new();
-        let mut h = vec![0.0f32; jd];
-        for i in 0..t {
-            let e = &ep[i * jd..(i + 1) * jd];
-            for _ in 0..RNNT_MAX_SYM {
-                for c in 0..jd {
-                    h[c] = tanh_fast(e[c] + dec.out[c]);
-                }
-                let logit = self.apply_output(&h, 1, lang);
-                let (best, best_val) = argmax_val(&logit, 0);
+        let mut h_buf = vec![0.0f32; MAX_SPEC * jd];
+        let mut logit_buf = vec![0.0f32; MAX_SPEC * vn];
+        let mut i = 0usize;
+        let mut blanks_in_row = 0usize;
+
+        while i < t {
+            let spec_k = if blanks_in_row < 2 {
+                1
+            } else if blanks_in_row < 6 {
+                4
+            } else {
+                MAX_SPEC
+            }
+            .min(t - i);
+
+            for s in 0..spec_k {
+                let e = &ep[(i + s) * jd..(i + s + 1) * jd];
+                tanh_add_f32(&mut h_buf[s * jd..(s + 1) * jd], e, &dec.out);
+            }
+            self.apply_output_into(
+                &h_buf[..spec_k * jd],
+                spec_k,
+                lang,
+                &mut logit_buf[..spec_k * vn],
+            );
+
+            let mut emitted_at: Option<usize> = None;
+            for s in 0..spec_k {
+                let logit = &logit_buf[s * vn..(s + 1) * vn];
+                let (best, best_val) = argmax_val(logit, 0);
                 let id = ids[best];
                 if id == 0 {
-                    break;
+                    blanks_in_row += 1;
+                    continue;
                 }
-                let lse = log_sum_exp(&logit, best_val);
+                let lse = log_sum_exp(logit, best_val);
                 toks.push(DecodedToken {
                     id,
-                    frame: frame0 + i as u32,
+                    frame: frame0 + (i + s) as u32,
                     logp: best_val - lse,
                 });
                 self.advance(dec, id);
+                blanks_in_row = 0;
+                emitted_at = Some(i + s);
+                break;
+            }
+
+            if let Some(frame_idx) = emitted_at {
+                // Up to `RNNT_MAX_SYM - 1` additional symbols on the same frame
+                let e = &ep[frame_idx * jd..(frame_idx + 1) * jd];
+                for _ in 1..RNNT_MAX_SYM {
+                    tanh_add_f32(&mut h_buf[..jd], e, &dec.out);
+                    self.apply_output_into(&h_buf[..jd], 1, lang, &mut logit_buf[..vn]);
+                    let (best, best_val) = argmax_val(&logit_buf[..vn], 0);
+                    let id = ids[best];
+                    if id == 0 {
+                        break;
+                    }
+                    let lse = log_sum_exp(&logit_buf[..vn], best_val);
+                    toks.push(DecodedToken {
+                        id,
+                        frame: frame0 + frame_idx as u32,
+                        logp: best_val - lse,
+                    });
+                    self.advance(dec, id);
+                }
+                i = frame_idx + 1;
+            } else {
+                i += spec_k;
             }
         }
         toks
@@ -707,14 +768,14 @@ impl Transducer {
         let ids = &self.lang_ids[lang].0;
         let mut toks = Vec::new();
         let mut h = vec![0.0f32; jd];
+        let mut logit = vec![0.0f32; ids.len()];
+        let mut dl = vec![0.0f32; dur.out_dim()];
         let mut i = dec.skip;
         while i < t {
             let e = &ep[i * jd..(i + 1) * jd];
-            for c in 0..jd {
-                h[c] = tanh_fast(e[c] + dec.out[c]);
-            }
-            let logit = self.apply_output(&h, 1, lang);
-            let dl = dur.apply(&h, 1);
+            tanh_add_f32(&mut h, e, &dec.out);
+            self.apply_output_into(&h, 1, lang, &mut logit);
+            dur.apply_into(&h, 1, &mut dl);
             let (best, best_val) = argmax_val(&logit, 0);
             let id = ids[best];
             let mut d;

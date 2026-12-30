@@ -91,10 +91,11 @@
     <header>
       <div class="brand">
         <h1>Sona-ASR · 浏览器端纯 Rust WASM 中英双语语音识别</h1>
-        <p>Zero-backend · 208 KB WASM SIMD128 · Zipformer v9a &amp; Zapformer v10 (TZF3–TZF8 · INT4 / 3-bit 4D-RVQ) · <a href="./index.html">切换 Chotu-TTS</a></p>
+        <p>Zero-backend · Web Worker + O3 WASM SIMD128 (~24× RT) · Zipformer v9a &amp; Zapformer v10 (TZF3–TZF8 · 3-bit 4D-RVQ) · <a href="./index.html">切换 Chotu-TTS</a></p>
       </div>
       <div class="badges">
         <span class="badge" id="badge-simd">WASM SIMD: checking…</span>
+        <span class="badge" id="badge-worker">Worker: init…</span>
         <span class="badge" id="badge-model">Model: not loaded</span>
       </div>
     </header>
@@ -122,6 +123,10 @@
           <label class="check">
             <input type="checkbox" id="chk-vad" checked />
             自动裁切首尾静音 (VAD)
+          </label>
+          <label class="check">
+            <input type="checkbox" id="chk-live" checked />
+            录音边说边预览 (Worker)
           </label>
         </div>
         <div class="status" id="model-status">正在初始化 WASM SIMD128 引擎…</div>
@@ -157,10 +162,11 @@
   </div>
 
   <script type="module">
-    import initWasm, { WasmSonaAsrEngine } from "./vendor/sona_asr_core.js";
-
     const $ = (id) => document.getElementById(id);
-    let engine = null;
+    let worker = null;
+    let modelLoaded = false;
+    let reqSeq = 0;
+    const pending = new Map();
     let mediaStream = null;
     let audioCtx = null;
     let scriptNode = null;
@@ -168,6 +174,33 @@
     let recChunks = [];
     let recSampleRate = 16000;
     let lastBlobUrl = null;
+    let liveTimer = null;
+    let liveBusy = false;
+    let recEpoch = 0;
+
+    function createWorker() {
+      const w = new Worker("./sona-worker.js", { type: "module" });
+      w.onmessage = (ev) => {
+        const msg = ev.data;
+        const p = pending.get(msg.id);
+        if (!p) return;
+        pending.delete(msg.id);
+        if (msg.ok) p.resolve(msg);
+        else p.reject(new Error(msg.error || "Worker error"));
+      };
+      w.onerror = (ev) => {
+        $("model-status").textContent = `Worker 错误: ${ev.message}`;
+      };
+      return w;
+    }
+
+    function callWorker(payload, transfers = []) {
+      const id = ++reqSeq;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        worker.postMessage({ ...payload, id }, transfers);
+      });
+    }
 
     async function resampleTo16k(pcm, inSr) {
       if (Math.round(inSr) === 16000) return pcm;
@@ -243,28 +276,19 @@
       player.style.display = "block";
     }
 
-    async function maybeGunzip(buf) {
-      const u8 = new Uint8Array(buf);
-      if (u8.length >= 2 && u8[0] === 0x1f && u8[1] === 0x8b) {
-        const ds = new DecompressionStream("gzip");
-        const stream = new Blob([u8]).stream().pipeThrough(ds);
-        return new Uint8Array(await new Response(stream).arrayBuffer());
-      }
-      return u8;
-    }
-
     async function loadModelBytes(rawBuf, label) {
-      $("model-status").textContent = `正在解压并加载 ${label}…`;
-      const t0 = performance.now();
-      const bytes = await maybeGunzip(rawBuf);
-      if (engine) { engine.free(); engine = null; }
-      engine = new WasmSonaAsrEngine(bytes);
-      const info = JSON.parse(engine.modelInfoJson());
-      const ms = (performance.now() - t0).toFixed(1);
-      const mib = (bytes.length / (1024 * 1024)).toFixed(2);
+      $("model-status").textContent = `正在后台 Worker 解压并加载 ${label}…`;
+      modelLoaded = false;
+      const bufCopy = rawBuf instanceof ArrayBuffer ? rawBuf.slice(0) : rawBuf.buffer.slice(0);
+      const { info, byteLength, ms } = await callWorker(
+        { type: "loadModel", buffer: bufCopy },
+        [bufCopy],
+      );
+      modelLoaded = true;
+      const mib = (byteLength / (1024 * 1024)).toFixed(2);
       $("badge-model").textContent = `${info.version} · ${mib} MiB · vocab ${info.vocabSize}`;
       $("badge-model").classList.add("ok");
-      $("model-status").textContent = `模型已就绪（${label}，加载耗时 ${ms} ms，tied=${info.tiedOutputEmbed}）`;
+      $("model-status").textContent = `模型已就绪（${label}，Worker 加载 ${ms.toFixed(1)} ms，tied=${info.tiedOutputEmbed}）`;
       $("btn-mic").disabled = false;
       $("btn-sample-zh").disabled = false;
       $("btn-sample-en").disabled = false;
@@ -293,26 +317,28 @@
       ]);
     }
 
-    function runTranscribe(rawPcm16k, note = "") {
-      if (!engine) { $("output").textContent = "请先加载模型。"; return; }
+    async function runTranscribe(rawPcm16k, note = "", { preview = false, epoch = recEpoch } = {}) {
+      if (!modelLoaded) { $("output").textContent = "请先加载模型。"; return; }
       const useVad = $("chk-vad").checked;
       const pcm16k = useVad ? trimLeadingTrailingSilence(rawPcm16k, 16000) : rawPcm16k;
       let sumSq = 0;
       for (let i = 0; i < pcm16k.length; i++) sumSq += pcm16k[i] * pcm16k[i];
       const rms = Math.sqrt(sumSq / Math.max(1, pcm16k.length));
-      const beam = parseInt($("sel-beam").value, 10) || 1;
+      const beam = preview ? 1 : (parseInt($("sel-beam").value, 10) || 1);
       const agc = $("chk-agc").checked;
-      const t0 = performance.now();
-      const json = engine.transcribeJsonWithGain
-        ? engine.transcribeJsonWithGain(pcm16k, 0, beam, agc)
-        : engine.transcribeJson(pcm16k, 0, beam);
-      const ms = performance.now() - t0;
-      const res = JSON.parse(json);
+      const copy = new Float32Array(pcm16k);
+      const { result: res, ms } = await callWorker(
+        { type: "transcribe", pcmBuffer: copy.buffer, langIdx: 0, beam, autoGain: agc },
+        [copy.buffer],
+      );
+      if (preview && epoch !== recEpoch) return;
       const dur = pcm16k.length / 16000;
       const rawDur = rawPcm16k.length / 16000;
       const xrt = ms > 0 ? (dur * 1000) / ms : 0;
       const text = res.text || "（静音 / 无识别文本）";
-      $("output").textContent = note ? `${text}\n\n[${note}]` : text;
+      $("output").textContent = preview
+        ? `🎙️ [实时预览] ${text}`
+        : (note ? `${text}\n\n[${note}]` : text);
       $("st-dur").textContent = useVad && Math.abs(rawDur - dur) > 0.1
         ? `${dur.toFixed(2)} s (原始 ${rawDur.toFixed(2)} s)`
         : `${dur.toFixed(2)} s`;
@@ -333,7 +359,7 @@
       }
       await ctx.close();
       const pcm16k = await resampleTo16k(mono, decoded.sampleRate);
-      runTranscribe(pcm16k, note);
+      await runTranscribe(pcm16k, note);
     }
 
     async function runSample(url, expected) {
@@ -344,9 +370,19 @@
       await decodeAudioBuffer(arr, new Blob([arr], { type: "audio/wav" }), `参考文本：${expected}`);
     }
 
+    function mergeRecChunks() {
+      const total = recChunks.reduce((a, b) => a + b.length, 0);
+      const merged = new Float32Array(total);
+      let off = 0;
+      for (const c of recChunks) { merged.set(c, off); off += c.length; }
+      return merged;
+    }
+
     async function toggleMic() {
       const btn = $("btn-mic");
       if (mediaStream) {
+        recEpoch++;
+        if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
         btn.classList.remove("recording");
         btn.textContent = "开始麦克风录音";
         $("meter-bar").style.width = "0%";
@@ -356,15 +392,14 @@
         mediaStream = null;
         await audioCtx?.close();
         audioCtx = null;
-        const total = recChunks.reduce((a, b) => a + b.length, 0);
-        const merged = new Float32Array(total);
-        let off = 0;
-        for (const c of recChunks) { merged.set(c, off); off += c.length; }
+        const merged = mergeRecChunks();
         const pcm16k = await resampleTo16k(merged, recSampleRate);
         showAudioPlayback(encodeWav16k(pcm16k));
-        runTranscribe(pcm16k);
+        await runTranscribe(pcm16k);
         return;
       }
+      recEpoch++;
+      const myEpoch = recEpoch;
       recChunks = [];
       mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: { channelCount: 1, echoCancellation: false, noiseSuppression: true, autoGainControl: true },
@@ -391,6 +426,23 @@
       btn.classList.add("recording");
       btn.textContent = "停止录音并识别";
       $("output").textContent = `正在录音 (${recSampleRate} Hz → 16 kHz sinc 重采样)… 说完后点击“停止录音并识别”。`;
+
+      // Non-blocking live interim preview inside Web Worker every ~900 ms
+      liveTimer = setInterval(async () => {
+        if (!$("chk-live").checked || liveBusy || !mediaStream || myEpoch !== recEpoch) return;
+        const merged = mergeRecChunks();
+        if (merged.length < recSampleRate * 0.7) return;
+        liveBusy = true;
+        try {
+          const pcm16k = await resampleTo16k(merged, recSampleRate);
+          if (mediaStream && myEpoch === recEpoch) {
+            await runTranscribe(pcm16k, "", { preview: true, epoch: myEpoch });
+          }
+        } catch (_) {
+        } finally {
+          liveBusy = false;
+        }
+      }, 900);
     }
 
     $("btn-load-default").addEventListener("click", loadDefaultModel);
@@ -430,10 +482,12 @@
     });
 
     (async () => {
-      await initWasm({ module_or_path: "./vendor/sona_asr_core_bg.wasm" });
-      const simd = WasmSonaAsrEngine.isSimdEnabled();
+      worker = createWorker();
+      const { simd } = await callWorker({ type: "init" });
       $("badge-simd").textContent = `WASM SIMD128: ${simd ? "ON" : "OFF"}`;
       if (simd) $("badge-simd").classList.add("ok");
+      $("badge-worker").textContent = "Web Worker: ON";
+      $("badge-worker").classList.add("ok");
       await loadDefaultModel();
     })();
   </script>

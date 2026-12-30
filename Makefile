@@ -35,12 +35,12 @@ build-wasm:
 	ls -lh $(WASM_OUT_DIR)/chotu_tts_core_bg.wasm $(WASM_OUT_DIR)/chotu_tts_core.js
 
 build-asr-wasm:
-	RUSTFLAGS="-C target-feature=+simd128 -C panic=abort -C opt-level=s" \
+	RUSTFLAGS="-C target-feature=+simd128 -C panic=abort -C opt-level=3" \
 		cargo build --release --target wasm32-unknown-unknown -p sona-asr-core --features wasm
 	mkdir -p $(ASR_WASM_OUT_DIR) demo/vendor
 	$(WASM_BINDGEN) $(ASR_WASM_TARGET) --out-dir $(ASR_WASM_OUT_DIR) --target web --no-typescript
 	@if command -v wasm-opt >/dev/null 2>&1; then \
-		wasm-opt -Os --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
+		wasm-opt -O3 --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
 			--strip-debug --strip-producers \
 			$(ASR_WASM_OUT_DIR)/sona_asr_core_bg.wasm -o $(ASR_WASM_OUT_DIR)/sona_asr_core_bg.opt.wasm && \
 		mv $(ASR_WASM_OUT_DIR)/sona_asr_core_bg.opt.wasm $(ASR_WASM_OUT_DIR)/sona_asr_core_bg.wasm; \
