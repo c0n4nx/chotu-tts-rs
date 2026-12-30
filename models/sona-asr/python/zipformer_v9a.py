@@ -641,9 +641,13 @@ class ZipformerDecoder(nn.Module):
         else:
             out = emb
         if self.lstm_hidden > 0:
-            # Explicit pure-PyTorch FP32 LSTM forward avoids macOS mkldnn primitive errors & AMP issues
+            # Use fused cuDNN LSTM on CUDA (400x fewer kernel launches); keep manual loop on CPU/MPS
+            # to avoid macOS mkldnn primitive errors.
             with torch.amp.autocast(device_type=out.device.type, enabled=False):
-                h_seq = self._run_lstm_seq(emb_raw.float())
+                if out.device.type == "cuda":
+                    h_seq, _ = self.lstm(emb_raw.float())
+                else:
+                    h_seq = self._run_lstm_seq(emb_raw.float())
                 out = out + (self.lstm_gate.float() * self.lstm_proj(h_seq)).to(out.dtype)
         return self.dropout(out)
 

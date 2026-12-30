@@ -46,7 +46,19 @@ build-asr-wasm:
 		mv $(ASR_WASM_OUT_DIR)/sona_asr_core_bg.opt.wasm $(ASR_WASM_OUT_DIR)/sona_asr_core_bg.wasm; \
 	fi
 	cp $(ASR_WASM_OUT_DIR)/sona_asr_core.js $(ASR_WASM_OUT_DIR)/sona_asr_core_bg.wasm demo/vendor/
-	ls -lh $(ASR_WASM_OUT_DIR)/sona_asr_core_bg.wasm $(ASR_WASM_OUT_DIR)/sona_asr_core.js
+	RUSTFLAGS="-C target-feature=+simd128,+relaxed-simd -C panic=abort -C opt-level=3" \
+		cargo build --release --target wasm32-unknown-unknown -p sona-asr-core --features wasm
+	$(WASM_BINDGEN) $(ASR_WASM_TARGET) --out-dir $(ASR_WASM_OUT_DIR)/relaxed --target web --no-typescript
+	@if command -v wasm-opt >/dev/null 2>&1; then \
+		wasm-opt -O3 --enable-simd --enable-relaxed-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
+			--strip-debug --strip-producers \
+			$(ASR_WASM_OUT_DIR)/relaxed/sona_asr_core_bg.wasm -o $(ASR_WASM_OUT_DIR)/sona_asr_core_relaxed_bg.wasm; \
+	else \
+		cp $(ASR_WASM_OUT_DIR)/relaxed/sona_asr_core_bg.wasm $(ASR_WASM_OUT_DIR)/sona_asr_core_relaxed_bg.wasm; \
+	fi
+	rm -rf $(ASR_WASM_OUT_DIR)/relaxed
+	cp $(ASR_WASM_OUT_DIR)/sona_asr_core_relaxed_bg.wasm demo/vendor/
+	ls -lh $(ASR_WASM_OUT_DIR)/sona_asr_core_bg.wasm $(ASR_WASM_OUT_DIR)/sona_asr_core_relaxed_bg.wasm $(ASR_WASM_OUT_DIR)/sona_asr_core.js
 
 build-web:
 	cd models/chotu-tts/web && bun install --frozen-lockfile || bun install

@@ -6,8 +6,9 @@ use std::{path::PathBuf, sync::Arc};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use sona_asr_train::{
-    AsrVocab, ExportFormat, QatMode, TzfExportOptions, ZapformerModel, ZapformerTrainConfig,
-    export_model_to_tzf, load_asr_checkpoint, load_manifest_jsonl, run_smoke_test, train_zapformer,
+    AsrVocab, ExportFormat, QatMode, TeacherEncCache, TzfExportOptions, ZapformerModel,
+    ZapformerTrainConfig, export_model_to_tzf, load_asr_checkpoint, load_fbank_mmap_dataset,
+    load_manifest_jsonl, run_smoke_test, train_zapformer, train_zapformer_mmap,
 };
 use tensa_audio_train::{AudioTrainError, Result};
 use tensa_cpu::CpuContext;
@@ -20,6 +21,7 @@ enum PresetArg {
     Nano8m,
     MicroVq4m,
     MicroRvq4m,
+    Micro4mBilingual,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -35,7 +37,7 @@ enum DeviceArg {
 #[derive(Debug, Parser)]
 #[command(
     name = "sona-asr-train",
-    about = "Pure-Rust GPU Zapformer v10 + TDT + CTC + 4D-VQ QAT ASR trainer powered by tensa"
+    about = "Pure-Rust GPU Zapformer v10 + TDT + CTC + EncKD + 4D-VQ QAT ASR trainer powered by tensa 0.20"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -47,7 +49,8 @@ enum Command {
     /// Runs CPU & GPU end-to-end smoke test (FP32, INT4g64 QAT, 4D-VQ/RVQ QAT, TZF7/TZF8 reload).
     SmokeTest,
 
-    /// Trains a Zapformer v10 + TDT + CTC (+ optional QAT) model over a JSONL audio manifest.
+    /// Trains a Zapformer v10 + Pruned TDT + CTC (+ optional Offline Teacher EncKD & Stage-2 QAT)
+    /// model over either a JSONL audio manifest or a shared float16 memmap Fbank cache.
     Train {
         /// Optional recipe JSON file (e.g. `models/sona-asr/recipes/zapformer_nano_8m.json`).
         #[arg(long)]
@@ -55,38 +58,65 @@ enum Command {
         /// Built-in preset when `--recipe` is omitted.
         #[arg(long, value_enum, default_value_t = PresetArg::Nano8m)]
         preset: PresetArg,
-        /// Input JSONL manifest (`{"audio": "...", "text": "..."}`).
+        /// Input JSONL manifest (`{"audio": "...", "text": "..."}`). Mutually exclusive with `--fbank-cache`.
         #[arg(long)]
-        manifest: PathBuf,
+        manifest: Option<PathBuf>,
+        /// Shared float16 memmap Fbank cache directory (`index.json` + `train_fbank.f16`).
+        #[arg(long)]
+        fbank_cache: Option<PathBuf>,
+        /// Optional offline Official-Teacher encoder output cache (`teacher_enc_index.json` + `train_teacher_enc.f16`).
+        #[arg(long)]
+        teacher_enc_cache: Option<PathBuf>,
         /// Vocabulary JSON file (`tokens.json`).
         #[arg(long)]
         vocab: PathBuf,
         /// Output directory for `.safetensors` checkpoints.
         #[arg(long, default_value = "runs/sona_asr")]
         out_dir: PathBuf,
-        /// Override total optimization steps.
+        /// Override Stage-1 optimization steps.
         #[arg(long)]
         steps: Option<usize>,
+        /// Optional Stage-2 QAT steps run automatically after Stage-1 (`0` disables Stage-2).
+        #[arg(long)]
+        qat_steps: Option<usize>,
         /// Override mini-batch size.
         #[arg(long)]
         batch_size: Option<usize>,
-        /// Override learning rate.
+        /// Override Stage-1 learning rate.
         #[arg(long)]
         lr: Option<f32>,
+        /// Override Stage-2 QAT learning rate.
+        #[arg(long)]
+        qat_lr: Option<f32>,
         /// Override QAT mode (`none`, `int4-group64`, `vq4d2-bit`, `rvq4d3-bit`).
         #[arg(long, value_enum)]
         qat: Option<QatMode>,
+        /// Pruned TDT joiner symbol window width (`0` = full lattice, default `16`).
+        #[arg(long)]
+        prune_range: Option<usize>,
+        /// Enable BF16 Tensor Core autocast (`tensa_core::amp::AutocastPolicy::Bf16`).
+        #[arg(long)]
+        bf16: Option<bool>,
+        /// Enable real-microphone acoustic augmentation (reverb, colored noise, gain, EQ, SpecAugment).
+        #[arg(long)]
+        real_mic_aug: Option<bool>,
+        /// Offline Teacher encoder KD weight (default `1.0` when `--teacher-enc-cache` is set).
+        #[arg(long)]
+        enc_kd_weight: Option<f32>,
         /// Optional warm-start `.safetensors` checkpoint.
         #[arg(long)]
         init_weights: Option<PathBuf>,
+        /// Optional direct `TZF7`/`TZF8` export path written & clean-room verified after training.
+        #[arg(long)]
+        export_tzf: Option<PathBuf>,
         /// Compute backend (`auto`, `cpu`, `metal`, `cuda`).
         #[arg(long, value_enum, default_value_t = DeviceArg::Auto)]
         device: DeviceArg,
         /// Log & `@@colt-metric` interval in steps.
-        #[arg(long, default_value_t = 10)]
+        #[arg(long, default_value_t = 20)]
         log_every: usize,
         /// Checkpoint save interval in steps.
-        #[arg(long, default_value_t = 500)]
+        #[arg(long, default_value_t = 2000)]
         save_every: usize,
         /// Deterministic PRNG seed.
         #[arg(long, default_value_t = 42)]
@@ -138,11 +168,12 @@ fn load_config(recipe: Option<&PathBuf>, preset: PresetArg) -> Result<ZapformerT
             PresetArg::Nano8m => ZapformerTrainConfig::preset_nano_8m(),
             PresetArg::MicroVq4m => ZapformerTrainConfig::preset_micro_vq_4m(),
             PresetArg::MicroRvq4m => ZapformerTrainConfig::preset_micro_rvq_4m(),
+            PresetArg::Micro4mBilingual => ZapformerTrainConfig::preset_micro_4m_bilingual(),
         })
     }
 }
 
-fn run() -> Result<()> {
+fn run() -> Result<bool> {
     let cli = Cli::parse();
     match cli.cmd {
         Command::SmokeTest => {
@@ -158,19 +189,28 @@ fn run() -> Result<()> {
                 tzf8_rvq_bytes = rep.tzf8_rvq_bytes,
                 "smoke-test passed"
             );
-            Ok(())
+            Ok(false)
         }
         Command::Train {
             recipe,
             preset,
             manifest,
+            fbank_cache,
+            teacher_enc_cache,
             vocab,
             out_dir,
             steps,
+            qat_steps,
             batch_size,
             lr,
+            qat_lr,
             qat,
+            prune_range,
+            bf16,
+            real_mic_aug,
+            enc_kd_weight,
             init_weights,
+            export_tzf,
             device,
             log_every,
             save_every,
@@ -185,6 +225,9 @@ fn run() -> Result<()> {
             if let Some(s) = steps {
                 cfg.steps = s;
             }
+            if let Some(qs) = qat_steps {
+                cfg.qat_steps = qs;
+            }
             if let Some(bs) = batch_size {
                 cfg.training.batch_size = bs;
             }
@@ -192,11 +235,29 @@ fn run() -> Result<()> {
                 cfg.qat_mode = q;
             }
             if let Some(v) = lr {
-                if cfg.qat_mode == QatMode::None {
+                if cfg.qat_steps > 0 || cfg.qat_mode == QatMode::None {
                     cfg.training.base_lr = v;
                 } else {
                     cfg.training.qat_lr = v;
                 }
+            }
+            if let Some(v) = qat_lr {
+                cfg.training.qat_lr = v;
+            }
+            if let Some(pr) = prune_range {
+                cfg.prune_range = pr;
+            }
+            if let Some(b) = bf16 {
+                cfg.bf16 = b;
+            }
+            if let Some(a) = real_mic_aug {
+                cfg.real_mic_aug = a;
+            }
+            if let Some(w) = enc_kd_weight {
+                cfg.enc_kd_weight = w;
+            }
+            if let Some(out) = export_tzf {
+                cfg.export_tzf = Some(out);
             }
 
             let vocab_tbl = AsrVocab::from_json_file(&vocab)?;
@@ -207,36 +268,119 @@ fn run() -> Result<()> {
                     cfg.model.vocab_size
                 )));
             }
-            let samples = load_manifest_jsonl(&manifest, &vocab_tbl)?;
 
-            let rep = match device {
-                DeviceArg::Cpu => {
-                    let dev = Device::new(Arc::new(CpuContext::new()))?;
-                    train_zapformer(&dev, &cfg, &samples)?
+            let teacher_cache = match teacher_enc_cache {
+                Some(ref dir) => Some(TeacherEncCache::open(dir)?),
+                None => None,
+            };
+
+            let rep = match (fbank_cache, manifest) {
+                (Some(cache_dir), None) => {
+                    let ds = load_fbank_mmap_dataset(&cache_dir, &vocab_tbl)?;
+                    match device {
+                        DeviceArg::Cpu => {
+                            let dev = Device::new(Arc::new(CpuContext::new()))?;
+                            train_zapformer_mmap(
+                                &dev,
+                                &cfg,
+                                &ds,
+                                teacher_cache.as_ref(),
+                                Some(&vocab_tbl.pieces),
+                            )?
+                        }
+                        #[cfg(feature = "cuda")]
+                        DeviceArg::Cuda | DeviceArg::Auto => {
+                            let dev =
+                                Device::new(Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?))?;
+                            train_zapformer_mmap(
+                                &dev,
+                                &cfg,
+                                &ds,
+                                teacher_cache.as_ref(),
+                                Some(&vocab_tbl.pieces),
+                            )?
+                        }
+                        #[cfg(all(target_os = "macos", feature = "cuda"))]
+                        DeviceArg::Metal => {
+                            let dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
+                            train_zapformer_mmap(
+                                &dev,
+                                &cfg,
+                                &ds,
+                                teacher_cache.as_ref(),
+                                Some(&vocab_tbl.pieces),
+                            )?
+                        }
+                        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+                        DeviceArg::Metal | DeviceArg::Auto => {
+                            let dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
+                            train_zapformer_mmap(
+                                &dev,
+                                &cfg,
+                                &ds,
+                                teacher_cache.as_ref(),
+                                Some(&vocab_tbl.pieces),
+                            )?
+                        }
+                        #[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
+                        DeviceArg::Auto => {
+                            let dev = Device::new(Arc::new(CpuContext::new()))?;
+                            train_zapformer_mmap(
+                                &dev,
+                                &cfg,
+                                &ds,
+                                teacher_cache.as_ref(),
+                                Some(&vocab_tbl.pieces),
+                            )?
+                        }
+                    }
                 }
-                #[cfg(feature = "cuda")]
-                DeviceArg::Cuda | DeviceArg::Auto => {
-                    let dev = Device::new(Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?))?;
-                    train_zapformer(&dev, &cfg, &samples)?
+                (None, Some(manifest_path)) => {
+                    let samples = load_manifest_jsonl(&manifest_path, &vocab_tbl)?;
+                    match device {
+                        DeviceArg::Cpu => {
+                            let dev = Device::new(Arc::new(CpuContext::new()))?;
+                            train_zapformer(&dev, &cfg, &samples)?
+                        }
+                        #[cfg(feature = "cuda")]
+                        DeviceArg::Cuda | DeviceArg::Auto => {
+                            let dev =
+                                Device::new(Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?))?;
+                            train_zapformer(&dev, &cfg, &samples)?
+                        }
+                        #[cfg(all(target_os = "macos", feature = "cuda"))]
+                        DeviceArg::Metal => {
+                            let dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
+                            train_zapformer(&dev, &cfg, &samples)?
+                        }
+                        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+                        DeviceArg::Metal | DeviceArg::Auto => {
+                            let dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
+                            train_zapformer(&dev, &cfg, &samples)?
+                        }
+                        #[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
+                        DeviceArg::Auto => {
+                            let dev = Device::new(Arc::new(CpuContext::new()))?;
+                            train_zapformer(&dev, &cfg, &samples)?
+                        }
+                    }
                 }
-                #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-                DeviceArg::Metal | DeviceArg::Auto => {
-                    let dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
-                    train_zapformer(&dev, &cfg, &samples)?
-                }
-                #[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
-                DeviceArg::Auto => {
-                    let dev = Device::new(Arc::new(CpuContext::new()))?;
-                    train_zapformer(&dev, &cfg, &samples)?
+                _ => {
+                    return Err(AudioTrainError::InvalidArg(
+                        "specify exactly one of --manifest <jsonl> or --fbank-cache <dir>"
+                            .to_owned(),
+                    ));
                 }
             };
             info!(
                 steps = rep.steps,
                 final_loss = rep.final_loss,
+                enc_kd = rep.final_enc_kd_loss,
+                preempted = rep.preempted,
                 checkpoint = %rep.final_checkpoint.display(),
                 "training complete"
             );
-            Ok(())
+            Ok(rep.preempted)
         }
         Command::Export {
             recipe,
@@ -287,7 +431,7 @@ fn run() -> Result<()> {
                 verify_frames = rep.verify_frames,
                 "export and clean-room reload verification succeeded"
             );
-            Ok(())
+            Ok(false)
         }
     }
 }
@@ -301,7 +445,8 @@ fn main() -> std::process::ExitCode {
         .init();
 
     match run() {
-        Ok(()) => std::process::ExitCode::SUCCESS,
+        Ok(false) => std::process::ExitCode::SUCCESS,
+        Ok(true) => std::process::ExitCode::from(75),
         Err(err) => {
             tracing::error!(error = %err, "sona-asr-train failed");
             std::process::ExitCode::FAILURE

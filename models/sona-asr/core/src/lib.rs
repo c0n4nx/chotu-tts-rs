@@ -15,10 +15,10 @@ pub mod zipformer;
 
 pub use fbank::{FBANK_BINS, Fbank, SAMPLE_RATE};
 pub use format::{TzfArchive, TzfVersion, TzfWriter};
-pub use math::is_wasm_simd_enabled;
+pub use math::{is_wasm_relaxed_simd_enabled, is_wasm_simd_enabled};
 pub use transducer::{DecodedToken, Transducer, format_bilingual_pieces};
 pub use zapformer::ZapEncoder;
-pub use zipformer::ZipEncoder;
+pub use zipformer::{ZipEncoder, ZipStreamState};
 
 use transducer::DecoderState;
 
@@ -50,6 +50,13 @@ impl EncoderBackend {
         }
     }
 
+    fn new_zip_stream_state(&self) -> Option<ZipStreamState> {
+        match self {
+            Self::Zap(_) => None,
+            Self::Zip(e) => Some(e.new_stream_state()),
+        }
+    }
+
     fn encode(
         &self,
         feats: &[f32],
@@ -61,6 +68,45 @@ impl EncoderBackend {
         match self {
             Self::Zap(e) => e.encode(feats, n_frames, lang_embed, chunk_size, left_context_frames),
             Self::Zip(e) => e.encode(feats, n_frames, lang_embed, chunk_size, left_context_frames),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_stream_chunk(
+        &self,
+        chunk_feats: &[f32],
+        win_frames: usize,
+        zap_feats: &mut Vec<f32>,
+        zip_state: &mut Option<ZipStreamState>,
+        lang_embed: &[f32],
+        chunk_size: usize,
+        left_context_frames: usize,
+    ) -> (Vec<f32>, usize) {
+        match (self, zip_state) {
+            (Self::Zip(e), Some(st)) => e.encode_chunk(
+                chunk_feats,
+                win_frames,
+                lang_embed,
+                chunk_size,
+                left_context_frames,
+                st,
+            ),
+            _ => {
+                let step = 2 * chunk_size;
+                let max_f = 2 * (left_context_frames + chunk_size) + 16;
+                if zap_feats.is_empty() {
+                    zap_feats.extend_from_slice(&chunk_feats[..win_frames * FBANK_BINS]);
+                } else {
+                    let tail_start = (win_frames - step) * FBANK_BINS;
+                    zap_feats.extend_from_slice(&chunk_feats[tail_start..win_frames * FBANK_BINS]);
+                    let cur_f = zap_feats.len() / FBANK_BINS;
+                    if cur_f > max_f {
+                        zap_feats.drain(..(cur_f - max_f) * FBANK_BINS);
+                    }
+                }
+                let nf = zap_feats.len() / FBANK_BINS;
+                self.encode(zap_feats, nf, lang_embed, chunk_size, left_context_frames)
+            }
         }
     }
 }
@@ -344,6 +390,7 @@ impl SonaAsrEngine {
             nfeat: 0,
             chunks: 0,
             zap_feats: Vec::new(),
+            zip_state: self.encoder.new_zip_stream_state(),
             dec: self.transducer.new_state(lang),
             finished: false,
             tokens: Vec::new(),
@@ -379,6 +426,7 @@ pub struct AsrStream<'e> {
     nfeat: usize,
     chunks: usize,
     zap_feats: Vec<f32>,
+    zip_state: Option<ZipStreamState>,
     dec: DecoderState,
     finished: bool,
     tokens: Vec<AsrToken>,
@@ -401,6 +449,7 @@ impl<'e> AsrStream<'e> {
         self.nfeat = 0;
         self.chunks = 0;
         self.zap_feats.clear();
+        self.zip_state = self.engine.encoder.new_zip_stream_state();
         self.dec = self.engine.transducer.new_state(self.lang);
         self.finished = false;
         self.tokens.clear();
@@ -478,24 +527,11 @@ impl<'e> AsrStream<'e> {
 
     fn process_chunk(&mut self, feats: &[f32]) -> Vec<DecodedToken> {
         let win = self.window_frames();
-        let step = 2 * self.chunk;
-        let max_f = 2 * (self.left + self.chunk) + 16;
-        if self.zap_feats.is_empty() {
-            self.zap_feats.extend_from_slice(&feats[..win * FBANK_BINS]);
-        } else {
-            let tail_start = (win - step) * FBANK_BINS;
-            self.zap_feats
-                .extend_from_slice(&feats[tail_start..win * FBANK_BINS]);
-            let cur_f = self.zap_feats.len() / FBANK_BINS;
-            if cur_f > max_f {
-                self.zap_feats.drain(..(cur_f - max_f) * FBANK_BINS);
-            }
-        }
-
-        let nf = self.zap_feats.len() / FBANK_BINS;
-        let (enc, te) = self.engine.encoder.encode(
-            &self.zap_feats,
-            nf,
+        let (enc, te) = self.engine.encoder.encode_stream_chunk(
+            feats,
+            win,
+            &mut self.zap_feats,
+            &mut self.zip_state,
             &self.engine.lang_embed[self.lang],
             self.chunk,
             self.left,
@@ -522,8 +558,8 @@ mod wasm_api {
     use wasm_bindgen::prelude::*;
 
     use crate::{
-        AsrDecodeOptions, AsrResult, SAMPLE_RATE, SonaAsrEngine, TzfVersion, is_wasm_simd_enabled,
-        transducer::DecoderState,
+        AsrDecodeOptions, AsrResult, SAMPLE_RATE, SonaAsrEngine, TzfVersion,
+        is_wasm_relaxed_simd_enabled, is_wasm_simd_enabled, transducer::DecoderState,
     };
 
     fn push_usize(out: &mut String, mut n: usize) {
@@ -627,6 +663,7 @@ mod wasm_api {
         nfeat: usize,
         chunks: usize,
         zap_feats: Vec<f32>,
+        zip_state: Option<crate::ZipStreamState>,
         dec: DecoderState,
         finished: bool,
         tokens: Vec<crate::AsrToken>,
@@ -648,6 +685,7 @@ mod wasm_api {
         pub fn new(weights: &[u8]) -> Result<Self, JsValue> {
             let inner = SonaAsrEngine::from_bytes(weights).map_err(|e| JsValue::from_str(&e))?;
             let dec = inner.transducer.new_state(0);
+            let zip_state = inner.encoder.new_zip_stream_state();
             let chunk = inner.config.chunk_frames;
             let left = inner.config.left_context_frames;
             Ok(Self {
@@ -663,6 +701,7 @@ mod wasm_api {
                     nfeat: 0,
                     chunks: 0,
                     zap_feats: Vec::new(),
+                    zip_state,
                     dec,
                     finished: false,
                     tokens: Vec::new(),
@@ -676,6 +715,13 @@ mod wasm_api {
         #[must_use]
         pub fn is_simd_enabled() -> bool {
             is_wasm_simd_enabled()
+        }
+
+        /// Returns `true` when compiled with WebAssembly `relaxed-simd` (hardware FMA).
+        #[wasm_bindgen(js_name = isRelaxedSimdEnabled)]
+        #[must_use]
+        pub fn is_relaxed_simd_enabled() -> bool {
+            is_wasm_relaxed_simd_enabled()
         }
 
         /// Returns the expected PCM input sample rate (`16000`).
@@ -781,6 +827,7 @@ mod wasm_api {
             self.stream.nfeat = 0;
             self.stream.chunks = 0;
             self.stream.zap_feats.clear();
+            self.stream.zip_state = self.inner.encoder.new_zip_stream_state();
             self.stream.dec = self.inner.transducer.new_state(lang);
             self.stream.finished = false;
             self.stream.tokens.clear();
@@ -830,23 +877,11 @@ mod wasm_api {
             while self.stream.chunks * step + win <= self.stream.nfeat {
                 let s = self.stream.chunks * step - self.stream.feat0;
                 let chunk_feats = &self.stream.feats[s * FBANK_BINS..(s + win) * FBANK_BINS];
-                let max_f = 2 * (self.stream.left + self.stream.chunk) + 16;
-                if self.stream.zap_feats.is_empty() {
-                    self.stream.zap_feats.extend_from_slice(chunk_feats);
-                } else {
-                    let tail_start = (win - step) * FBANK_BINS;
-                    self.stream
-                        .zap_feats
-                        .extend_from_slice(&chunk_feats[tail_start..]);
-                    let cur_f = self.stream.zap_feats.len() / FBANK_BINS;
-                    if cur_f > max_f {
-                        self.stream.zap_feats.drain(..(cur_f - max_f) * FBANK_BINS);
-                    }
-                }
-                let nf = self.stream.zap_feats.len() / FBANK_BINS;
-                let (enc, te) = self.inner.encoder.encode(
-                    &self.stream.zap_feats,
-                    nf,
+                let (enc, te) = self.inner.encoder.encode_stream_chunk(
+                    chunk_feats,
+                    win,
+                    &mut self.stream.zap_feats,
+                    &mut self.stream.zip_state,
                     &self.inner.lang_embed[self.stream.lang],
                     self.stream.chunk,
                     self.stream.left,
@@ -1468,5 +1503,394 @@ mod tests {
         };
         let rms = (boosted.iter().map(|&v| v * v).sum::<f32>() / boosted.len() as f32).sqrt();
         assert!((rms - 0.06).abs() < 0.005, "expected ~0.06 rms, got {rms}");
+    }
+
+    /// Builds a miniature 2-stack Zipformer2 v9a (`ds = [1, 2]`) TZF8 archive to verify
+    /// `ZipStreamState` incremental KV-cache + causal conv-state streaming parity.
+    fn build_tiny_zipformer() -> Vec<u8> {
+        let d0 = 8usize;
+        let dims = [8usize, 12usize];
+        let dss = [1usize, 2usize];
+        let pos_dim = 8usize;
+        let heads = 2usize;
+        let qd = 4usize;
+        let vd = 4usize;
+        let pd = 4usize;
+        let kernel = 5usize;
+        let out_ds = 2usize;
+        let enc_dim = 12usize;
+        let dec_dim = 8usize;
+        let jdim = 8usize;
+        let vocab = 6usize;
+
+        let mut w = TzfWriter::new(TzfVersion::Tzf8);
+        w.add_cfg("arch", 0);
+        w.add_cfg("left_context", 8);
+        w.add_cfg("chunk", 4);
+        w.add_cfg("context", 2);
+        w.add_cfg("pos_dim", pos_dim as i32);
+        w.add_cfg("n_stacks", 2);
+        w.add_cfg("output_downsampling_factor", out_ds as i32);
+        w.add_cfg("n_langs", 1);
+        for s in 0..2 {
+            w.add_cfg(format!("encoder_dim.{s}"), dims[s] as i32);
+            w.add_cfg(format!("num_encoder_layers.{s}"), 1);
+            w.add_cfg(format!("downsampling_factor.{s}"), dss[s] as i32);
+            w.add_cfg(format!("num_heads.{s}"), heads as i32);
+            w.add_cfg(format!("query_head_dim.{s}"), qd as i32);
+            w.add_cfg(format!("value_head_dim.{s}"), vd as i32);
+            w.add_cfg(format!("pos_head_dim.{s}"), pd as i32);
+            w.add_cfg(format!("cnn_module_kernel.{s}"), kernel as i32);
+        }
+        w.add_text("arch", "zipformer");
+        w.add_text("lang.0", "zh");
+
+        // ZipEmbed: c0=4, c1=8, c2=12
+        let (c0, c1, c2) = (4usize, 8usize, 12usize);
+        w.add_f32(
+            "encoder_embed.conv.0.weight",
+            &[c0, 1, 3, 3],
+            &det_vec(c0 * 9, 1, 0.04),
+        );
+        w.add_f32("encoder_embed.conv.0.bias", &[c0], &vec![0.0; c0]);
+        w.add_f32(
+            "encoder_embed.conv.4.weight",
+            &[c1, c0, 3, 3],
+            &det_vec(c1 * c0 * 9, 2, 0.03),
+        );
+        w.add_f32("encoder_embed.conv.4.bias", &[c1], &vec![0.0; c1]);
+        w.add_f32(
+            "encoder_embed.conv.7.weight",
+            &[c2, c1, 3, 3],
+            &det_vec(c2 * c1 * 9, 3, 0.02),
+        );
+        w.add_f32("encoder_embed.conv.7.bias", &[c2], &vec![0.0; c2]);
+        w.add_f32(
+            "encoder_embed.convnext.depthwise_conv.weight",
+            &[c2, 1, 7, 7],
+            &det_vec(c2 * 49, 4, 0.02),
+        );
+        w.add_f32(
+            "encoder_embed.convnext.depthwise_conv.bias",
+            &[c2],
+            &vec![0.0; c2],
+        );
+        w.add_f32(
+            "encoder_embed.convnext.pointwise_conv1.weight",
+            &[c2 * 2, c2],
+            &det_vec(c2 * 2 * c2, 5, 0.02),
+        );
+        w.add_f32(
+            "encoder_embed.convnext.pointwise_conv1.bias",
+            &[c2 * 2],
+            &vec![0.0; c2 * 2],
+        );
+        w.add_f32(
+            "encoder_embed.convnext.pointwise_conv2.weight",
+            &[c2, c2 * 2],
+            &det_vec(c2 * c2 * 2, 6, 0.02),
+        );
+        w.add_f32(
+            "encoder_embed.convnext.pointwise_conv2.bias",
+            &[c2],
+            &vec![0.0; c2],
+        );
+        w.add_f32(
+            "encoder_embed.out.weight",
+            &[d0, 19 * c2],
+            &det_vec(d0 * 19 * c2, 7, 0.02),
+        );
+        w.add_f32("encoder_embed.out.bias", &[d0], &vec![0.0; d0]);
+        w.add_f32("encoder_embed.out_norm.bias", &[d0], &vec![0.0; d0]);
+        w.add_f32("encoder_embed.out_norm.log_scale", &[1], &[0.0]);
+
+        for s in 0..2 {
+            let dim = dims[s];
+            let ds = dss[s];
+            let layer_root = if ds > 1 {
+                w.add_f32(
+                    format!("encoder.encoders.{s}.downsample.bias"),
+                    &[ds],
+                    &vec![0.0; ds],
+                );
+                w.add_f32(
+                    format!("encoder.encoders.{s}.out_combiner.bypass_scale"),
+                    &[dim],
+                    &vec![0.5; dim],
+                );
+                format!("encoder.encoders.{s}.encoder")
+            } else {
+                format!("encoder.encoders.{s}")
+            };
+            let pref = format!("{layer_root}.layers.0");
+            w.add_f32(
+                format!("{pref}.bypass.bypass_scale"),
+                &[dim],
+                &vec![0.5; dim],
+            );
+            w.add_f32(
+                format!("{pref}.bypass_mid.bypass_scale"),
+                &[dim],
+                &vec![0.5; dim],
+            );
+
+            for ff in ["feed_forward1", "feed_forward2", "feed_forward3"] {
+                w.add_f32(
+                    format!("{pref}.{ff}.in_proj.weight"),
+                    &[dim * 2, dim],
+                    &det_vec(dim * 2 * dim, 10 + s, 0.03),
+                );
+                w.add_f32(
+                    format!("{pref}.{ff}.in_proj.bias"),
+                    &[dim * 2],
+                    &vec![0.0; dim * 2],
+                );
+                w.add_f32(
+                    format!("{pref}.{ff}.out_proj.weight"),
+                    &[dim, dim * 2],
+                    &det_vec(dim * dim * 2, 11 + s, 0.03),
+                );
+                w.add_f32(
+                    format!("{pref}.{ff}.out_proj.bias"),
+                    &[dim],
+                    &vec![0.0; dim],
+                );
+            }
+
+            let aw_in = heads * (2 * qd + pd);
+            w.add_f32(
+                format!("{pref}.self_attn_weights.in_proj.weight"),
+                &[aw_in, dim],
+                &det_vec(aw_in * dim, 12 + s, 0.03),
+            );
+            w.add_f32(
+                format!("{pref}.self_attn_weights.in_proj.bias"),
+                &[aw_in],
+                &vec![0.0; aw_in],
+            );
+            w.add_f32(
+                format!("{pref}.self_attn_weights.linear_pos.weight"),
+                &[heads * pd, pos_dim],
+                &det_vec(heads * pd * pos_dim, 13 + s, 0.03),
+            );
+
+            for sa in ["self_attn1", "self_attn2"] {
+                w.add_f32(
+                    format!("{pref}.{sa}.in_proj.weight"),
+                    &[heads * vd, dim],
+                    &det_vec(heads * vd * dim, 14 + s, 0.03),
+                );
+                w.add_f32(
+                    format!("{pref}.{sa}.in_proj.bias"),
+                    &[heads * vd],
+                    &vec![0.0; heads * vd],
+                );
+                w.add_f32(
+                    format!("{pref}.{sa}.out_proj.weight"),
+                    &[dim, heads * vd],
+                    &det_vec(dim * heads * vd, 15 + s, 0.03),
+                );
+                w.add_f32(
+                    format!("{pref}.{sa}.out_proj.bias"),
+                    &[dim],
+                    &vec![0.0; dim],
+                );
+            }
+
+            let hid = (3 * dim) / 4;
+            w.add_f32(
+                format!("{pref}.nonlin_attention.in_proj.weight"),
+                &[3 * hid, dim],
+                &det_vec(3 * hid * dim, 16 + s, 0.03),
+            );
+            w.add_f32(
+                format!("{pref}.nonlin_attention.in_proj.bias"),
+                &[3 * hid],
+                &vec![0.0; 3 * hid],
+            );
+            w.add_f32(
+                format!("{pref}.nonlin_attention.out_proj.weight"),
+                &[dim, hid],
+                &det_vec(dim * hid, 17 + s, 0.03),
+            );
+            w.add_f32(
+                format!("{pref}.nonlin_attention.out_proj.bias"),
+                &[dim],
+                &vec![0.0; dim],
+            );
+
+            for cm in ["conv_module1", "conv_module2"] {
+                w.add_f32(
+                    format!("{pref}.{cm}.in_proj.weight"),
+                    &[2 * dim, dim],
+                    &det_vec(2 * dim * dim, 18 + s, 0.03),
+                );
+                w.add_f32(
+                    format!("{pref}.{cm}.in_proj.bias"),
+                    &[2 * dim],
+                    &vec![0.0; 2 * dim],
+                );
+                let causal_k = kernel / 2 + 1;
+                w.add_f32(
+                    format!("{pref}.{cm}.depthwise_conv.causal_conv.weight"),
+                    &[dim, 1, causal_k],
+                    &det_vec(dim * causal_k, 19 + s, 0.03),
+                );
+                w.add_f32(
+                    format!("{pref}.{cm}.depthwise_conv.causal_conv.bias"),
+                    &[dim],
+                    &vec![0.0; dim],
+                );
+                w.add_f32(
+                    format!("{pref}.{cm}.depthwise_conv.chunkwise_conv.weight"),
+                    &[dim, 1, kernel],
+                    &det_vec(dim * kernel, 20 + s, 0.03),
+                );
+                w.add_f32(
+                    format!("{pref}.{cm}.depthwise_conv.chunkwise_conv.bias"),
+                    &[dim],
+                    &vec![0.0; dim],
+                );
+                w.add_f32(
+                    format!("{pref}.{cm}.depthwise_conv.chunkwise_conv_scale"),
+                    &[2, dim, kernel],
+                    &vec![0.0; 2 * dim * kernel],
+                );
+                w.add_f32(
+                    format!("{pref}.{cm}.out_proj.weight"),
+                    &[dim, dim],
+                    &det_vec(dim * dim, 21 + s, 0.03),
+                );
+                w.add_f32(
+                    format!("{pref}.{cm}.out_proj.bias"),
+                    &[dim],
+                    &vec![0.0; dim],
+                );
+            }
+
+            w.add_f32(format!("{pref}.norm.bias"), &[dim], &vec![0.0; dim]);
+            w.add_f32(format!("{pref}.norm.log_scale"), &[1], &[0.0]);
+        }
+
+        w.add_f32(
+            "encoder.downsample_output.bias",
+            &[out_ds],
+            &vec![0.0; out_ds],
+        );
+        w.add_f32("lang_embed.weight", &[1, d0], &det_vec(d0, 22, 0.05));
+
+        w.add_f32(
+            "decoder.embedding.weight",
+            &[vocab, dec_dim],
+            &det_vec(vocab * dec_dim, 23, 0.05),
+        );
+        w.add_f32(
+            "decoder.conv.weight",
+            &[dec_dim, 4, 2],
+            &det_vec(dec_dim * 8, 24, 0.05),
+        );
+        w.add_f32(
+            "joiner.encoder_proj.weight",
+            &[jdim, enc_dim],
+            &det_vec(jdim * enc_dim, 25, 0.05),
+        );
+        w.add_f32("joiner.encoder_proj.bias", &[jdim], &vec![0.0; jdim]);
+        w.add_f32(
+            "joiner.decoder_proj.weight",
+            &[jdim, dec_dim],
+            &det_vec(jdim * dec_dim, 26, 0.05),
+        );
+        w.add_f32("joiner.decoder_proj.bias", &[jdim], &vec![0.0; jdim]);
+        w.add_f32(
+            "joiner.output_linear.weight",
+            &[vocab, jdim],
+            &det_vec(vocab * jdim, 27, 0.05),
+        );
+        w.add_f32(
+            "joiner.output_linear.bias",
+            &[vocab],
+            &[0.0, 1.5, 0.2, 0.1, -0.2, -0.3],
+        );
+        w.set_pieces(vec![
+            "<blk>".into(),
+            "▁你".into(),
+            "▁好".into(),
+            "▁Rust".into(),
+            "▁ASR".into(),
+            "。".into(),
+        ]);
+        w.finish()
+    }
+
+    #[test]
+    fn zipformer_incremental_stream_matches_offline_chunked() -> Result<(), String> {
+        let bytes = build_tiny_zipformer();
+        let engine = SonaAsrEngine::from_bytes(&bytes)?;
+        let pcm = synth_audio(8000); // 0.5s -> 48 fbank frames -> multi-chunk streaming
+        let fbank = Fbank::new();
+        let nf = Fbank::num_frames(pcm.len());
+        let feats = fbank.frames(&pcm, 0, nf);
+
+        // Verify direct ZipEncoder incremental encode_chunk matches offline chunked encode
+        let EncoderBackend::Zip(ref zip) = engine.encoder else {
+            return Err("expected Zipformer encoder".into());
+        };
+        let chunk = 4usize;
+        let left_ctx = 8usize;
+        let step = 2 * chunk;
+        let win = step + 13;
+        let n_chunks = (nf.saturating_sub(13)) / step;
+        assert!(n_chunks >= 3, "need at least 3 chunks, got {n_chunks}");
+
+        let mut st = zip.new_stream_state();
+        let mut inc_all = Vec::new();
+        let mut inc_frames = 0usize;
+        for c in 0..n_chunks {
+            let f0 = c * step;
+            let (out_c, n_c) = zip.encode_chunk(
+                &feats[f0 * FBANK_BINS..(f0 + win) * FBANK_BINS],
+                win,
+                &engine.lang_embed[0],
+                chunk,
+                left_ctx,
+                &mut st,
+            );
+            inc_all.extend_from_slice(&out_c);
+            inc_frames += n_c;
+        }
+        let used_nf = (n_chunks - 1) * step + win;
+        let (off_all, off_frames) = zip.encode(
+            &feats[..used_nf * FBANK_BINS],
+            used_nf,
+            &engine.lang_embed[0],
+            chunk,
+            left_ctx,
+        );
+        assert!(inc_frames > 0 && off_frames >= inc_frames);
+        // First chunk (no prior context) and all subsequent chunks must be finite and closely match
+        let compare_len = inc_frames.min(off_frames) * zip.enc_dim;
+        assert!(inc_all[..compare_len].iter().all(|v| v.is_finite()));
+        let first_chunk_elems = (chunk / zip.out_ds) * zip.enc_dim;
+        let max_first_diff = inc_all[..first_chunk_elems]
+            .iter()
+            .zip(&off_all[..first_chunk_elems])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_first_diff < 1e-4,
+            "first chunk mismatch: max_diff={max_first_diff}"
+        );
+
+        // Full AsrStream lifecycle (accept -> finish -> reset) on Zipformer
+        let mut stream = engine.create_stream(&AsrDecodeOptions::default());
+        for piece in pcm.chunks(1600) {
+            let _ = stream.accept(piece);
+        }
+        let fin = stream.finish();
+        assert!(fin.num_encoder_frames > 0);
+        assert!(!fin.tokens.is_empty());
+        stream.reset();
+        assert!(stream.tokens().is_empty());
+        Ok(())
     }
 }

@@ -360,12 +360,13 @@ def validate_distill_hygiene(
 
 def apply_paired_real_mic_augment(
     feats: torch.Tensor,
-    feat_lens: torch.Tensor,
-    target_lens: torch.Tensor,
+    feat_lens_list: Sequence[int],
+    target_lens_list: Sequence[int],
     freq_masks: int = 2,
     time_masks: int = 2,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Returns `(feats_clean_padded, feats_student_aug, new_feat_lens)` with IDENTICAL frame alignment!
+    """Returns `(feats_clean_padded, feats_student_aug, new_feat_lens)` with IDENTICAL frame alignment
+    and ZERO blocking CUDA `.item()` synchronizations per batch!
 
     - Both Teacher (`feats_clean_padded`) and Student (`feats_student_aug`) get identical random
       leading/trailing silence padding so output frames `T_S == T_T` align 1-to-1!
@@ -377,41 +378,40 @@ def apply_paired_real_mic_augment(
     """
     b, t, f = feats.shape
     device = feats.device
-    lens = feat_lens.clone()
 
     lead_pads = [0] * b
     trail_pads = [0] * b
+    new_lens_list = [0] * b
     new_max_t = t
     for i in range(b):
-        ti = int(lens[i].item())
-        is_speech = int(target_lens[i].item()) > 0
+        ti = int(feat_lens_list[i])
+        is_speech = int(target_lens_list[i]) > 0
         if is_speech and ti >= 16 and random.random() < 0.50:
             lp = random.randint(8, 70) if random.random() < 0.85 else 0
             tp = random.randint(5, 45) if random.random() < 0.70 else 0
             lead_pads[i] = lp
             trail_pads[i] = tp
             new_max_t = max(new_max_t, ti + lp + tp)
+        new_lens_list[i] = ti + lead_pads[i] + trail_pads[i]
 
     x_clean = torch.full((b, new_max_t, f), _FBANK_PAD_VAL, dtype=feats.dtype, device=device)
     x_aug = torch.full((b, new_max_t, f), _FBANK_PAD_VAL, dtype=feats.dtype, device=device)
     freq_axis = torch.linspace(-1.0, 1.0, f, dtype=feats.dtype, device=device)
 
     for i in range(b):
-        ti = int(lens[i].item())
+        ti = int(feat_lens_list[i])
         lp, tp = lead_pads[i], trail_pads[i]
-        tot_i = ti + lp + tp
+        tot_i = new_lens_list[i]
         seg_clean = feats[i, :ti, :]
         x_clean[i, lp : lp + ti, :] = seg_clean
 
         seg = seg_clean.clone()
-        is_speech = int(target_lens[i].item()) > 0
+        is_speech = int(target_lens_list[i]) > 0
 
         # 1. Room reverberation smear in log-mel power domain (50% prob, RT60 ~ 0.12-0.40s)
         if is_speech and ti >= 20 and random.random() < 0.50:
-            # Decay per 10ms frame in log-power: -0.35 to -1.1 (i.e. exp(-0.5) ≈ 0.60 energy/frame)
             decay_ln = random.uniform(-1.1, -0.35)
-            wet_ln = random.uniform(-2.6, -0.9)  # DRR ~ 4..11 dB
-            # Fast vectorized 8-tap exponential IIR approximation (zero Python loop over T!)
+            wet_ln = random.uniform(-2.6, -0.9)
             rev = seg.clone()
             for lag in (1, 2, 4, 8):
                 if lag < ti:
@@ -437,12 +437,11 @@ def apply_paired_real_mic_augment(
             if tp > 0:
                 x_aug[i, lp + ti : tot_i, :] = (room_prof.unsqueeze(0) + 0.6 * torch.randn((tp, f), dtype=feats.dtype, device=device)).clamp(min=_FBANK_PAD_VAL)
         x_aug[i, lp : lp + ti, :] = seg
-        lens[i] = tot_i
 
-        # 4. Power-domain additive colored background noise (SNR 5-28 dB)
+        # 4. Power-domain additive colored background noise (SNR 5-28 dB) — pure GPU, zero `.item()`!
         if is_speech and tot_i >= 16 and random.random() < 0.65:
-            sig_level = float(seg.mean().item())
-            noise_base = max(_FBANK_PAD_VAL, sig_level - random.uniform(1.2, 6.5))
+            sig_level = seg.mean()
+            noise_base = (sig_level - random.uniform(1.2, 6.5)).clamp(min=_FBANK_PAD_VAL)
             noise_mel = (
                 noise_base
                 + random.uniform(-2.2, 1.0) * freq_axis.unsqueeze(0)
@@ -450,18 +449,21 @@ def apply_paired_real_mic_augment(
             ).clamp(min=_FBANK_PAD_VAL)
             x_aug[i, :tot_i, :] = torch.logaddexp(x_aug[i, :tot_i, :], noise_mel)
 
-        # 5. Kaldi-safe SpecAugment (mean-filled, NEVER 0.0)
+        # 5. Kaldi-safe SpecAugment (mean-filled via 0-d GPU tensor, NEVER 0.0 and zero `.item()`!)
         if tot_i >= 8:
-            fill_val = float(x_aug[i, :tot_i, :].mean().item())
+            fill_val = x_aug[i, :tot_i, :].mean()
             for _ in range(freq_masks):
                 fw = random.randint(0, min(14, f // 4))
-                f0 = random.randint(0, max(0, f - fw))
-                x_aug[i, :tot_i, f0 : f0 + fw] = fill_val
+                if fw > 0:
+                    f0 = random.randint(0, max(0, f - fw))
+                    x_aug[i, :tot_i, f0 : f0 + fw] = fill_val
             for _ in range(time_masks):
                 tw = random.randint(0, min(25, max(1, tot_i // 6)))
-                t0 = random.randint(0, max(0, tot_i - tw))
-                x_aug[i, t0 : t0 + tw, :] = fill_val
+                if tw > 0:
+                    t0 = random.randint(0, max(0, tot_i - tw))
+                    x_aug[i, t0 : t0 + tw, :] = fill_val
 
+    lens = torch.tensor(new_lens_list, dtype=torch.long, device=device)
     return x_clean, x_aug, lens
 
 
@@ -469,24 +471,144 @@ def collate_distill_batch(
     batch: Sequence[Utterance],
     tok: OfficialTinyAsrTokenizer,
     device: torch.device,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, List[int], List[int]]:
     max_t = max(u.fbank.shape[0] for u in batch)
     feats = torch.full((len(batch), max_t, 80), _FBANK_PAD_VAL, dtype=torch.float32)
-    feat_lens = torch.zeros(len(batch), dtype=torch.long)
+    feat_lens_list: List[int] = []
     tok_lists: List[List[int]] = []
     for i, u in enumerate(batch):
-        t = u.fbank.shape[0]
+        t = int(u.fbank.shape[0])
         feats[i, :t] = torch.from_numpy(np.array(u.fbank, dtype=np.float32, copy=True))
-        feat_lens[i] = t
+        feat_lens_list.append(t)
         tok_lists.append([] if u.slice_name == "silence" else tok.encode(u.text))
     max_u = max((len(x) for x in tok_lists), default=0)
     targets = torch.zeros((len(batch), max(1, max_u)), dtype=torch.long)
-    target_lens = torch.zeros(len(batch), dtype=torch.long)
+    target_lens_list = [len(ids) for ids in tok_lists]
     for i, ids in enumerate(tok_lists):
         if ids:
             targets[i, : len(ids)] = torch.tensor(ids, dtype=torch.long)
-        target_lens[i] = len(ids)
-    return feats.to(device), feat_lens.to(device), targets.to(device), target_lens.to(device)
+    feat_lens = torch.tensor(feat_lens_list, dtype=torch.long)
+    target_lens = torch.tensor(target_lens_list, dtype=torch.long)
+    if device.type == "cuda":
+        feats = feats.pin_memory().to(device, non_blocking=True)
+        feat_lens = feat_lens.pin_memory().to(device, non_blocking=True)
+        targets = targets.pin_memory().to(device, non_blocking=True)
+        target_lens = target_lens.pin_memory().to(device, non_blocking=True)
+    else:
+        feats = feats.to(device)
+        feat_lens = feat_lens.to(device)
+        targets = targets.to(device)
+        target_lens = target_lens.to(device)
+    return feats, feat_lens, targets, target_lens, feat_lens_list, target_lens_list
+
+
+def save_tensa_tokenizer_artifacts(
+    cache_dir: Path,
+    train_pool: Sequence[Utterance],
+    tok: OfficialTinyAsrTokenizer,
+) -> None:
+    """Persist exact Official 5,416 `tokens.json` and pre-encoded `train_tokens.json` inside
+    `cache_dir` so pure-Rust `sona-asr-train` (`tensa 0.20.0`) reads bit-exact SPM targets."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    tok.save(cache_dir)
+    encoded: List[List[int]] = [
+        [] if u.slice_name == "silence" else tok.encode(u.text) for u in train_pool
+    ]
+    tmp = cache_dir / "train_tokens.json.tmp"
+    tmp.write_text(json.dumps(encoded, separators=(",", ":")), encoding="utf-8")
+    tmp.replace(cache_dir / "train_tokens.json")
+
+
+@torch.no_grad()
+def export_teacher_enc_cache(
+    teacher: ZipformerV9aModel,
+    train_pool: Sequence[Utterance],
+    out_dir: Path,
+    device: torch.device,
+    batch_size: int = 64,
+) -> Path:
+    """Precompute clean 67.2M Official Teacher encoder outputs (`[t_out, enc_dim]` float16) once
+    for downstream pure-Rust `tensa 0.20.0` `EncKD` distillation."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    idx_path = out_dir / "teacher_enc_index.json"
+    bin_path = out_dir / "train_teacher_enc.f16"
+    teacher.eval()
+    teacher_amp_dtype = (
+        torch.bfloat16
+        if (device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8)
+        else torch.float16
+    )
+    teacher_use_amp = device.type == "cuda"
+
+    # Process length-sorted utterances in batches to minimize padding waste
+    order = sorted(range(len(train_pool)), key=lambda i: train_pool[i].fbank.shape[0])
+    entries: Dict[str, List[int]] = {}
+    frame_offset = 0
+    t0 = time.time()
+    total = len(order)
+    tmp_bin = out_dir / "train_teacher_enc.f16.tmp"
+
+    with tmp_bin.open("wb") as fh:
+        for start in range(0, total, batch_size):
+            batch_idxs = order[start : start + batch_size]
+            batch = [train_pool[i] for i in batch_idxs]
+            max_t = max(int(u.fbank.shape[0]) for u in batch)
+            feats = torch.full((len(batch), max_t, 80), _FBANK_PAD_VAL, dtype=torch.float32)
+            lens_list: List[int] = []
+            for bi, u in enumerate(batch):
+                ti = int(u.fbank.shape[0])
+                feats[bi, :ti] = torch.from_numpy(np.array(u.fbank, dtype=np.float32, copy=True))
+                lens_list.append(ti)
+            feats_d = feats.to(device, non_blocking=(device.type == "cuda"))
+            lens_d = torch.tensor(lens_list, dtype=torch.long, device=device)
+
+            with torch.amp.autocast(device.type, enabled=teacher_use_amp, dtype=teacher_amp_dtype):
+                t_enc, t_enc_lens = teacher.forward_encoder(feats_d, lens_d, chunk_size=-1)
+            t_enc_f16 = t_enc.to(dtype=torch.float16).cpu().numpy()
+            t_lens_cpu = t_enc_lens.cpu().tolist()
+
+            for bi, u in enumerate(batch):
+                t_out = int(t_lens_cpu[bi])
+                if t_out <= 0:
+                    continue
+                arr = np.ascontiguousarray(t_enc_f16[bi, :t_out, :], dtype=np.float16)
+                fh.write(arr.tobytes())
+                entries[u.utt_id] = [frame_offset, t_out]
+                frame_offset += t_out
+
+            done = min(total, start + batch_size)
+            if done == total or (start // batch_size) % 25 == 0:
+                elapsed = max(1e-3, time.time() - t0)
+                rate = done / elapsed
+                emit_colt_metric({
+                    "phase": "teacher_cache",
+                    "done": done,
+                    "total": total,
+                    "unit": "utts",
+                    "rate": round(rate, 1),
+                    "eta_secs": int((total - done) / max(1e-6, rate)),
+                })
+
+    tmp_bin.replace(bin_path)
+    tmp_idx = out_dir / "teacher_enc_index.json.tmp"
+    tmp_idx.write_text(
+        json.dumps(
+            {
+                "enc_dim": int(teacher.cfg.enc_out_dim),
+                "total_frames": frame_offset,
+                "entries": entries,
+            },
+            separators=(",", ":"),
+        ),
+        encoding="utf-8",
+    )
+    tmp_idx.replace(idx_path)
+    print(
+        f"[teacher-cache] Exported {len(entries)} utts ({frame_offset} frames, dim={teacher.cfg.enc_out_dim}) "
+        f"to {out_dir} in {time.time() - t0:.1f}s",
+        flush=True,
+    )
+    return idx_path
 
 
 # ---------------------------------------------------------------------------
@@ -594,9 +716,9 @@ def run_distill_stage(
             hi = min(n_pool, lo + bucket_window)
             batch = [sorted_pool[rng.randrange(lo, hi)] for _ in range(batch_size)]
 
-        feats, feat_lens, targets, target_lens = collate_distill_batch(batch, tok, device)
+        feats, feat_lens, targets, target_lens, feat_lens_list, target_lens_list = collate_distill_batch(batch, tok, device)
         if spec_aug:
-            feats_clean, feats_aug, feat_lens_in = apply_paired_real_mic_augment(feats, feat_lens, target_lens)
+            feats_clean, feats_aug, feat_lens_in = apply_paired_real_mic_augment(feats, feat_lens_list, target_lens_list)
         else:
             feats_clean, feats_aug, feat_lens_in = feats, feats, feat_lens
 
@@ -996,6 +1118,23 @@ def run_smoke_test() -> None:
     s_zap = ZapformerAsrModel(s_zap_cfg).to(device)
 
     with tempfile.TemporaryDirectory() as td:
+        # Verify ZipformerDecoder nn.LSTM vs manual _run_lstm_seq numerical parity
+        dummy_emb = torch.randn(2, 7, t_cfg.decoder_dim)
+        with torch.no_grad():
+            h_manual = teacher.decoder._run_lstm_seq(dummy_emb)
+            h_cudnn, _ = teacher.decoder.lstm(dummy_emb)
+            assert float((h_manual - h_cudnn).abs().max()) < 1e-5, "LSTM parity mismatch!"
+
+        # Verify Tensa token artifacts + offline Teacher encoder cache export
+        tc_dir = Path(td) / "teacher_cache"
+        save_tensa_tokenizer_artifacts(Path(td) / "fbank_cache", train_pool, tok)
+        assert (Path(td) / "fbank_cache" / "tokens.json").is_file()
+        assert (Path(td) / "fbank_cache" / "train_tokens.json").is_file()
+        tc_idx = export_teacher_enc_cache(teacher, train_pool, tc_dir, device, batch_size=2)
+        tc_meta = json.loads(tc_idx.read_text(encoding="utf-8"))
+        assert tc_meta["enc_dim"] == t_cfg.enc_out_dim
+        assert len(tc_meta["entries"]) == len(train_pool)
+
         for name, stu in [("zip7m", s_zip), ("micro4m", s_zap)]:
             cdir = Path(td) / name
             ok = run_distill_stage(
@@ -1102,6 +1241,7 @@ def main() -> None:
     ap.add_argument("--student", choices=["zip7m", "micro4m"], default="zip7m")
     ap.add_argument("--out-dir", type=Path, default=Path("out/distill_v1_zip7m"))
     ap.add_argument("--fbank-cache", type=Path, default=Path("/tmp/fbank_distill_mmap"))
+    ap.add_argument("--export-teacher-cache", type=Path, default=None, help="Optional dir to precompute Official Teacher enc_out float16 cache for tensa")
     ap.add_argument("--prepare-only", action="store_true")
     ap.add_argument("--max-per-slice", type=int, default=30000)
     ap.add_argument("--batch-size", type=int, default=16)
@@ -1123,6 +1263,11 @@ def main() -> None:
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # 1. Load Official TinyASR zh tokenizer & config
@@ -1139,7 +1284,9 @@ def main() -> None:
         train_pool, eval_pool = load_fbank_memmap_cache(args.fbank_cache)
 
     validate_distill_hygiene(train_pool, eval_pool, tok)
-    if args.prepare_only:
+    if not (args.fbank_cache / "train_tokens.json").is_file() or not (args.fbank_cache / "tokens.json").is_file():
+        save_tensa_tokenizer_artifacts(args.fbank_cache, train_pool, tok)
+    if args.prepare_only and args.export_teacher_cache is None:
         print(f"[prepare-only] Ready: train={len(train_pool)} eval={len(eval_pool)} vocab={tok.vocab_size}", flush=True)
         return
 
@@ -1153,6 +1300,12 @@ def main() -> None:
     for p in teacher.parameters():
         p.requires_grad_(False)
     print(f"Loaded frozen Official TinyASR zh FP32 Teacher ({teacher.count_shipped_params():,} params) on {device}", flush=True)
+
+    if args.export_teacher_cache is not None and not (args.export_teacher_cache / "teacher_enc_index.json").is_file():
+        export_teacher_enc_cache(teacher, train_pool, args.export_teacher_cache, device, batch_size=64)
+    if args.prepare_only:
+        print(f"[prepare-only] Fbank + Teacher cache ready: train={len(train_pool)} eval={len(eval_pool)}", flush=True)
+        return
 
     # 4. Build student (structured-pruned warm-start for zip7m, or tied micro4m Zapformer)
     if args.student == "zip7m":

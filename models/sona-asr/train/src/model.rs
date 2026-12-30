@@ -1983,22 +1983,30 @@ impl<B: PrimBackend> ZapJoiner<B> {
 }
 
 impl<B: PrimBackend + TrainBackend> ZapJoiner<B> {
-    fn forward(
+    fn forward_pruned(
         &self,
         enc_out: &Variable<B>,
         dec_out: &Variable<B>,
         tied_emb_w: &Variable<B>,
         qat_ops: Option<&Arc<SharedQatOps<B>>>,
+        pruned_dp: Option<(&Tensor<B>, usize)>,
     ) -> Result<(Variable<B>, Option<Variable<B>>)> {
         let ep = self.encoder_proj.forward(enc_out, qat_ops)?; // [B, T_out, jdim]
         let dp = self.decoder_proj.forward(dec_out, qat_ops)?; // [B, U+1, jdim]
         let (b, t_out, jdim) = (ep.dims()[0], ep.dims()[1], ep.dims()[2]);
         let u_plus_1 = dp.dims()[1];
 
-        let joint = ep
-            .reshape([b, t_out, 1, jdim])?
-            .add(&dp.reshape([b, 1, u_plus_1, jdim])?)?
-            .tanh()?;
+        let joint = if let Some((flat_idx, s_range)) = pruned_dp {
+            let dp_flat = dp.reshape([b * u_plus_1, jdim])?;
+            let dp_pruned = dp_flat
+                .index_select(0, flat_idx)?
+                .reshape([b, t_out, s_range, jdim])?;
+            ep.reshape([b, t_out, 1, jdim])?.add(&dp_pruned)?.tanh()?
+        } else {
+            ep.reshape([b, t_out, 1, jdim])?
+                .add(&dp.reshape([b, 1, u_plus_1, jdim])?)?
+                .tanh()?
+        };
 
         let out_b = self.output_bias.var();
         let tok_logits = if self.tied_output_embed {
@@ -2265,10 +2273,40 @@ impl<B: PrimBackend + TrainBackend> ZapformerModel<B> {
         left_frames: usize,
         qat_ops: Option<&Arc<SharedQatOps<B>>>,
     ) -> Result<ZapformerForwardOutput<B>> {
+        self.forward_pruned(
+            feats,
+            padded_targets,
+            lang_idx,
+            chunk_size,
+            left_frames,
+            qat_ops,
+            None,
+        )
+    }
+
+    /// Runs the complete encoder + stateless 2-conv decoder + optional pruned TDT joiner.
+    ///
+    /// When `pruned_dp` is `Some((flat_idx, s_range))`, `flat_idx` must be a 1D `I32`/`U32` tensor
+    /// of length `B * T_out * s_range` indexing into flattened `dec_out` (`[B * (U + 1), jdim]`),
+    /// reducing joiner activation memory and GEMM FLOPs by `~(U + 1) / s_range` (typically `4x-6x`).
+    ///
+    /// # Errors
+    /// Propagates shape or execution errors.
+    pub fn forward_pruned(
+        &self,
+        feats: &Variable<B>,
+        padded_targets: &Tensor<B>,
+        lang_idx: usize,
+        chunk_size: usize,
+        left_frames: usize,
+        qat_ops: Option<&Arc<SharedQatOps<B>>>,
+        pruned_dp: Option<(&Tensor<B>, usize)>,
+    ) -> Result<ZapformerForwardOutput<B>> {
         let enc_out = self.encode(feats, lang_idx, chunk_size, left_frames, qat_ops)?;
         let (dec_out, emb_w) = self.decoder.forward(padded_targets, qat_ops)?;
-        let (token_logits, dur_logits) =
-            self.joiner.forward(&enc_out, &dec_out, &emb_w, qat_ops)?;
+        let (token_logits, dur_logits) = self
+            .joiner
+            .forward_pruned(&enc_out, &dec_out, &emb_w, qat_ops, pruned_dp)?;
         let ctc_logits = self
             .ctc_head
             .as_ref()

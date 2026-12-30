@@ -14,6 +14,14 @@ use std::{
     time::Instant,
 };
 
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(not(unix))]
+use std::{
+    io::{Read, Seek, SeekFrom},
+    sync::Mutex,
+};
+
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use safetensors::{Dtype as StDtype, SafeTensors, tensor::TensorView};
 use serde::Deserialize;
@@ -23,8 +31,9 @@ use tensa_audio_train::{
     TdtLossConfig,
 };
 use tensa_autograd::Variable;
+use tensa_core::amp::{AutocastGuard, AutocastPolicy, bump_autocast_epoch};
 use tensa_cpu::CpuContext;
-use tensa_nn::Parameter;
+use tensa_nn::{Linear, Module, Parameter};
 use tensa_ops::{SharedQatOps, SharedSeqLossOps, TrainBackend};
 use tensa_optim::{AdamW, Optimizer, ParamGroup, clip_grad_norm};
 use tensa_tensor::{Device, PrimBackend, Tensor};
@@ -32,9 +41,15 @@ use tracing::info;
 
 use crate::{
     config::{QatMode, ZapformerTrainConfig},
-    export::{ExportFormat, TzfExportOptions, default_vocab_pieces, export_model_to_tzf_bytes},
+    export::{
+        ExportFormat, TzfExportOptions, default_vocab_pieces, export_model_to_tzf,
+        export_model_to_tzf_bytes,
+    },
     model::ZapformerModel,
 };
+
+/// Kaldi log-Mel floor (`ln(1.1920929e-7)`) used for padding and silence frames.
+const FBANK_PAD_VAL: f32 = -15.942_385;
 
 // --------------------------------------------------------------------------- Vocab & Manifest
 
@@ -208,14 +223,478 @@ impl AsrVocab {
 /// Single pre-extracted ASR training utterance (100 Hz 80-bin Kaldi log-Mel Fbank + target IDs).
 #[derive(Debug, Clone)]
 pub struct AsrSample {
+    /// Utterance identifier (used to look up optional offline teacher encoder representations).
+    pub utt_id: String,
     /// Flattened `[T_fbank, 80]` Kaldi log-Mel filterbank features from `sona_asr_core::Fbank`.
     pub feats: Vec<f32>,
     /// Number of 100 Hz Fbank frames (`feats.len() / 80`).
     pub num_frames: usize,
-    /// Non-blank target token IDs (`1..vocab_size`).
+    /// Non-blank target token IDs (`1..vocab_size`), empty for silence hard negatives.
     pub targets: Vec<u32>,
     /// Original transcript text.
     pub text: String,
+}
+
+/// Converts an IEEE-754 half-precision (`binary16`) bit pattern to `f32` without `unsafe`.
+#[inline]
+#[must_use]
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from((bits >> 15) & 1) << 31;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
+    if exp == 0 {
+        if mant == 0 {
+            f32::from_bits(sign)
+        } else {
+            let val = (mant as f32) * (2.0_f32).powi(-24);
+            if sign != 0 { -val } else { val }
+        }
+    } else if exp == 31 {
+        f32::from_bits(sign | 0x7f80_0000 | (mant << 13))
+    } else {
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+}
+
+#[cfg(unix)]
+fn read_file_exact_at(file: &fs::File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn read_file_exact_at(file: &Mutex<fs::File>, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    let mut fh = file
+        .lock()
+        .map_err(|_| io::Error::other("file lock poisoned"))?;
+    fh.seek(SeekFrom::Start(offset))?;
+    fh.read_exact(buf)
+}
+
+#[derive(Debug, Clone)]
+struct FbankMmapEntry {
+    utt_id: String,
+    frame_offset: u64,
+    num_frames: usize,
+    targets: Vec<u32>,
+    text: String,
+}
+
+/// Page-cached, zero-`unsafe` reader over the flat float16 Fbank cache written by
+/// `distill_from_tinyasr.py --prepare-only` (`index.json` + `train_fbank.f16` + optional
+/// `train_tokens.json`).
+#[derive(Debug)]
+pub struct FbankMmapDataset {
+    entries: Vec<FbankMmapEntry>,
+    sorted_indices: Vec<usize>,
+    #[cfg(unix)]
+    bin_file: fs::File,
+    #[cfg(not(unix))]
+    bin_file: Mutex<fs::File>,
+}
+
+impl FbankMmapDataset {
+    /// Total number of training utterances in the dataset.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if the dataset contains zero utterances.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Reads utterance `idx` from the float16 binary cache on demand (served from OS page cache).
+    ///
+    /// # Errors
+    /// Returns [`AudioTrainError`] on out-of-bounds index or I/O failure.
+    pub fn read_sample(&self, idx: usize) -> Result<AsrSample> {
+        let e = self
+            .entries
+            .get(idx)
+            .ok_or_else(|| AudioTrainError::InvalidArg(format!("dataset index {idx} OOB")))?;
+        let n_elems = e.num_frames * FBANK_BINS;
+        let byte_off = e.frame_offset * (FBANK_BINS as u64) * 2;
+        let mut raw = vec![0u8; n_elems * 2];
+        read_file_exact_at(&self.bin_file, byte_off, &mut raw)?;
+        let mut feats = Vec::with_capacity(n_elems);
+        for &chunk in raw.as_chunks::<2>().0 {
+            feats.push(f16_to_f32(u16::from_le_bytes(chunk)));
+        }
+        Ok(AsrSample {
+            utt_id: e.utt_id.clone(),
+            feats,
+            num_frames: e.num_frames,
+            targets: e.targets.clone(),
+            text: e.text.clone(),
+        })
+    }
+
+    /// Returns length-sorted utterance indices for efficient length-bucketed batching.
+    #[must_use]
+    pub fn sorted_indices(&self) -> &[usize] {
+        &self.sorted_indices
+    }
+}
+
+/// Loads a shared float16 Fbank cache directory (`index.json` + `train_fbank.f16`, plus optional
+/// `train_tokens.json` with exact SentencePiece token IDs).
+///
+/// # Errors
+/// Propagates filesystem or JSON schema errors.
+pub fn load_fbank_mmap_dataset(cache_dir: &Path, vocab: &AsrVocab) -> Result<FbankMmapDataset> {
+    let idx_path = cache_dir.join("index.json");
+    let bin_path = cache_dir.join("train_fbank.f16");
+    let raw = fs::read_to_string(&idx_path)?;
+    let root: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| AudioTrainError::InvalidArg(format!("parse {}: {e}", idx_path.display())))?;
+    let train_entries = root
+        .get("train")
+        .and_then(|v| v.get("entries"))
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| {
+            AudioTrainError::InvalidArg(format!(
+                "missing train.entries array in {}",
+                idx_path.display()
+            ))
+        })?;
+
+    // Optional pre-encoded exact SentencePiece tokens written by `distill_from_tinyasr.py --prepare-only`.
+    let pre_tokens: Option<Vec<Vec<u32>>> = {
+        let tok_path = cache_dir.join("train_tokens.json");
+        if tok_path.is_file() {
+            let traw = fs::read_to_string(&tok_path)?;
+            let parsed: Vec<Vec<u32>> = serde_json::from_str(&traw).map_err(|e| {
+                AudioTrainError::InvalidArg(format!("parse {}: {e}", tok_path.display()))
+            })?;
+            if parsed.len() == train_entries.len() {
+                info!(
+                    path = %tok_path.display(),
+                    count = parsed.len(),
+                    "loaded exact pre-encoded SentencePiece train_tokens.json"
+                );
+                Some(parsed)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    let max_valid = (vocab.len().saturating_sub(1)).max(1) as u32;
+    let mut entries = Vec::with_capacity(train_entries.len());
+    for (i, row) in train_entries.iter().enumerate() {
+        let arr = row.as_array().ok_or_else(|| {
+            AudioTrainError::InvalidArg(format!("train.entries[{i}] must be 5-element array"))
+        })?;
+        if arr.len() < 5 {
+            continue;
+        }
+        let utt_id = arr[0].as_str().unwrap_or("").to_owned();
+        let slice_name = arr[1].as_str().unwrap_or("");
+        let text = arr[2].as_str().unwrap_or("").to_owned();
+        let frame_offset = arr[3].as_u64().unwrap_or(0);
+        let num_frames = arr[4].as_u64().unwrap_or(0) as usize;
+        if num_frames < 11 {
+            continue;
+        }
+        let is_silence = slice_name == "silence" || text.trim().is_empty();
+        let targets = if is_silence {
+            Vec::new()
+        } else if let Some(ref pt) = pre_tokens {
+            pt[i]
+                .iter()
+                .copied()
+                .filter(|&id| id > 0)
+                .map(|id| id.min(max_valid))
+                .collect()
+        } else {
+            vocab.encode(&text)
+        };
+        entries.push(FbankMmapEntry {
+            utt_id,
+            frame_offset,
+            num_frames,
+            targets,
+            text,
+        });
+    }
+
+    if entries.is_empty() {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "fbank cache {} yielded 0 valid training utterances",
+            cache_dir.display()
+        )));
+    }
+
+    let mut sorted_indices: Vec<usize> = (0..entries.len()).collect();
+    sorted_indices.sort_by_key(|&i| entries[i].num_frames);
+
+    let bin_file = fs::File::open(&bin_path)?;
+    #[cfg(not(unix))]
+    let bin_file = Mutex::new(bin_file);
+
+    Ok(FbankMmapDataset {
+        entries,
+        sorted_indices,
+        bin_file,
+    })
+}
+
+/// Optional offline Official 67.2M Teacher encoder output cache (`teacher_enc_index.json` +
+/// `train_teacher_enc.f16`) for zero-teacher-overhead GPU `EncKD` (MSE + Cosine) distillation.
+#[derive(Debug)]
+pub struct TeacherEncCache {
+    /// Teacher output hidden dimension (e.g. `512` for Official `TinyASR zh`).
+    pub enc_dim: usize,
+    entries: BTreeMap<String, (u64, usize)>,
+    #[cfg(unix)]
+    bin_file: fs::File,
+    #[cfg(not(unix))]
+    bin_file: Mutex<fs::File>,
+}
+
+impl TeacherEncCache {
+    /// Opens an offline teacher encoder cache directory produced by
+    /// `distill_from_tinyasr.py --export-teacher-cache`.
+    ///
+    /// # Errors
+    /// Propagates filesystem or JSON schema errors.
+    pub fn open(cache_dir: &Path) -> Result<Self> {
+        let idx_path = cache_dir.join("teacher_enc_index.json");
+        let bin_path = cache_dir.join("train_teacher_enc.f16");
+        let raw = fs::read_to_string(&idx_path)?;
+        let root: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            AudioTrainError::InvalidArg(format!("parse {}: {e}", idx_path.display()))
+        })?;
+        let enc_dim = root
+            .get("enc_dim")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| AudioTrainError::InvalidArg("missing enc_dim in teacher index".into()))?
+            as usize;
+        if enc_dim == 0 {
+            return Err(AudioTrainError::InvalidArg(
+                "teacher enc_dim must be > 0".into(),
+            ));
+        }
+        let mut entries = BTreeMap::new();
+        if let Some(obj) = root.get("entries").and_then(serde_json::Value::as_object) {
+            for (utt_id, val) in obj {
+                if let Some(arr) = val.as_array()
+                    && arr.len() >= 2
+                    && let (Some(off), Some(t_out)) = (arr[0].as_u64(), arr[1].as_u64())
+                {
+                    entries.insert(utt_id.clone(), (off, t_out as usize));
+                }
+            }
+        }
+        if entries.is_empty() {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "teacher encoder cache {} contains 0 entries",
+                cache_dir.display()
+            )));
+        }
+        let bin_file = fs::File::open(&bin_path)?;
+        #[cfg(not(unix))]
+        let bin_file = Mutex::new(bin_file);
+        Ok(Self {
+            enc_dim,
+            entries,
+            bin_file,
+        })
+    }
+
+    /// Reads up to `max_t_out` frames of teacher encoder output for `utt_id` into `dst`
+    /// (`[max_t_out, enc_dim]`) and returns the number of frames populated (`0` if absent).
+    ///
+    /// # Errors
+    /// Propagates filesystem read errors.
+    pub fn read_into(&self, utt_id: &str, max_t_out: usize, dst: &mut [f32]) -> Result<usize> {
+        let Some(&(frame_offset, t_out)) = self.entries.get(utt_id) else {
+            return Ok(0);
+        };
+        let t_copy = t_out.min(max_t_out);
+        if t_copy == 0 {
+            return Ok(0);
+        }
+        let n_elems = t_copy * self.enc_dim;
+        let byte_off = frame_offset * (self.enc_dim as u64) * 2;
+        let mut raw = vec![0u8; n_elems * 2];
+        read_file_exact_at(&self.bin_file, byte_off, &mut raw)?;
+        for (dst_v, &chunk) in dst[..n_elems].iter_mut().zip(raw.as_chunks::<2>().0) {
+            *dst_v = f16_to_f32(u16::from_le_bytes(chunk));
+        }
+        Ok(t_copy)
+    }
+}
+
+#[inline]
+fn log_add_exp(a: f32, b: f32) -> f32 {
+    let m = a.max(b);
+    let d = (a - b).abs();
+    m + (-d).exp().ln_1p()
+}
+
+/// Applies frame-count-preserving real-microphone acoustic augmentation to a single utterance's
+/// `[num_frames, 80]` Kaldi log-Mel spectrogram:
+/// 1. 4-tap exponential room reverberation smear (`logaddexp` at lags 1, 2, 4, 8)
+/// 2. Random gain shift (`-15 dB` to `+11 dB`)
+/// 3. Microphone EQ tilt across the 80 Mel bins
+/// 4. Power-domain colored background noise (`SNR 5-28 dB`)
+/// 5. Kaldi-safe mean-filled SpecAugment (`2` frequency masks, `2` time masks)
+pub fn apply_real_mic_augment(
+    feats: &mut [f32],
+    num_frames: usize,
+    is_speech: bool,
+    rng: &mut StdRng,
+) {
+    if num_frames == 0 || feats.len() < num_frames * FBANK_BINS {
+        return;
+    }
+    let slice = &mut feats[..num_frames * FBANK_BINS];
+    let mut freq_axis = [0.0f32; FBANK_BINS];
+    for (k, v) in freq_axis.iter_mut().enumerate() {
+        *v = -1.0 + 2.0 * (k as f32) / ((FBANK_BINS - 1) as f32);
+    }
+
+    // 1. Room reverberation smear in log-mel power domain (50% prob)
+    if is_speech && num_frames >= 20 && rng.random::<f32>() < 0.50 {
+        let decay_ln = rng.random_range(-1.1_f32..-0.35_f32);
+        let wet_ln = rng.random_range(-2.6_f32..-0.9_f32);
+        let mut rev = slice.to_vec();
+        let mut next = vec![FBANK_PAD_VAL; slice.len()];
+        for lag in [1usize, 2, 4, 8] {
+            if lag < num_frames {
+                let shift_delta = decay_ln * (lag as f32);
+                for t in 0..num_frames {
+                    let row_off = t * FBANK_BINS;
+                    if t >= lag {
+                        let prev_off = (t - lag) * FBANK_BINS;
+                        for f in 0..FBANK_BINS {
+                            next[row_off + f] =
+                                log_add_exp(rev[row_off + f], rev[prev_off + f] + shift_delta);
+                        }
+                    } else {
+                        next[row_off..row_off + FBANK_BINS]
+                            .copy_from_slice(&rev[row_off..row_off + FBANK_BINS]);
+                    }
+                }
+                std::mem::swap(&mut rev, &mut next);
+            }
+        }
+        for (dst, r) in slice.iter_mut().zip(&rev) {
+            *dst = log_add_exp(*dst, *r + wet_ln);
+        }
+    }
+
+    // 2. Random mic gain shift (-15 dB to +11 dB)
+    if is_speech && num_frames >= 8 && rng.random::<f32>() < 0.75 {
+        let gain = rng.random_range(-3.5_f32..2.5_f32);
+        for v in slice.iter_mut() {
+            *v = (*v + gain).max(FBANK_PAD_VAL);
+        }
+    }
+
+    // 3. Microphone EQ tilt across 80 Mel bins
+    if is_speech && num_frames >= 8 && rng.random::<f32>() < 0.55 {
+        let c1 = rng.random_range(-1.5_f32..1.5_f32);
+        let c2 = rng.random_range(-0.6_f32..0.6_f32);
+        let mut eq = [0.0f32; FBANK_BINS];
+        for k in 0..FBANK_BINS {
+            let x = freq_axis[k];
+            eq[k] = c1 * x + c2 * (x * x - 0.33);
+        }
+        for frame in slice.as_chunks_mut::<FBANK_BINS>().0 {
+            for (v, &e) in frame.iter_mut().zip(&eq) {
+                *v = (*v + e).max(FBANK_PAD_VAL);
+            }
+        }
+    }
+
+    // 4. Power-domain additive colored background noise (SNR 5-28 dB)
+    if is_speech && num_frames >= 16 && rng.random::<f32>() < 0.65 {
+        let sig_level = slice.iter().copied().sum::<f32>() / (slice.len() as f32);
+        let noise_base = (sig_level - rng.random_range(1.2_f32..6.5_f32)).max(FBANK_PAD_VAL);
+        let tilt = rng.random_range(-2.2_f32..1.0_f32);
+        for frame in slice.as_chunks_mut::<FBANK_BINS>().0 {
+            for (k, v) in frame.iter_mut().enumerate() {
+                // Fast approximate Gaussian jitter via sum of 3 uniforms
+                let jitter =
+                    (rng.random::<f32>() + rng.random::<f32>() + rng.random::<f32>() - 1.5) * 1.4;
+                let n = (noise_base + tilt * freq_axis[k] + jitter).max(FBANK_PAD_VAL);
+                *v = log_add_exp(*v, n);
+            }
+        }
+    }
+
+    // 5. Kaldi-safe mean-filled SpecAugment (NEVER 0.0!)
+    if num_frames >= 8 {
+        let fill_val = slice.iter().copied().sum::<f32>() / (slice.len() as f32);
+        for _ in 0..2 {
+            let fw = rng.random_range(0..=14usize.min(FBANK_BINS / 4));
+            if fw > 0 {
+                let f0 = rng.random_range(0..=(FBANK_BINS - fw));
+                for frame in slice.as_chunks_mut::<FBANK_BINS>().0 {
+                    frame[f0..f0 + fw].fill(fill_val);
+                }
+            }
+        }
+        let max_tw = 25usize.min((num_frames / 6).max(1));
+        for _ in 0..2 {
+            let tw = rng.random_range(0..=max_tw);
+            if tw > 0 {
+                let t0 = rng.random_range(0..=(num_frames - tw));
+                slice[t0 * FBANK_BINS..(t0 + tw) * FBANK_BINS].fill(fill_val);
+            }
+        }
+    }
+}
+
+/// Computes host-side monotonic pruned TDT window offsets (`[B, max_t_out]`) and flattened
+/// decoder-projection `index_select` indices (`[B * max_t_out * s_eff]`) with zero GPU syncs.
+#[must_use]
+pub fn build_pruned_tdt_offsets(
+    enc_lengths: &[i32],
+    target_lengths: &[i32],
+    max_t_out: usize,
+    max_u: usize,
+    prune_range: usize,
+) -> Option<(Vec<i32>, Vec<i32>, usize)> {
+    let u_plus_1 = max_u + 1;
+    if prune_range == 0 || prune_range >= u_plus_1 {
+        return None;
+    }
+    let b = enc_lengths.len();
+    let s_eff = prune_range;
+    let mut offsets = vec![0i32; b * max_t_out];
+    let mut dp_flat_idx = Vec::with_capacity(b * max_t_out * s_eff);
+
+    for bi in 0..b {
+        let t_len = (enc_lengths[bi].max(1) as usize).min(max_t_out);
+        let u_len = (target_lengths[bi].max(0) as usize).min(max_u);
+        let max_off = (u_len + 1).saturating_sub(s_eff);
+        let denom = t_len.saturating_sub(1).max(1) as f32;
+        for t in 0..max_t_out {
+            let off = if max_off == 0 || t == 0 {
+                0usize
+            } else if t >= t_len.saturating_sub(1) {
+                max_off
+            } else {
+                (((t as f32) / denom) * (max_off as f32))
+                    .round()
+                    .clamp(0.0, max_off as f32) as usize
+            };
+            offsets[bi * max_t_out + t] = off as i32;
+            let row_base = bi * u_plus_1;
+            for s in 0..s_eff {
+                let u = (off + s).min(max_u);
+                dp_flat_idx.push((row_base + u) as i32);
+            }
+        }
+    }
+    Some((offsets, dp_flat_idx, s_eff))
 }
 
 /// Collated mini-batch ready for GPU forward + fused TDT/CTC loss.
@@ -344,6 +823,7 @@ pub fn load_manifest_jsonl(manifest_path: &Path, vocab: &AsrVocab) -> Result<Vec
             _ => vocab.encode(&entry.text),
         };
         samples.push(AsrSample {
+            utt_id: format!("manifest_{line_no}"),
             feats,
             num_frames: nf,
             targets,
@@ -377,7 +857,7 @@ pub fn collate_batch(samples: &[&AsrSample], context_size: usize, output_ds: usi
         .unwrap_or(1)
         .max(1);
 
-    let mut feats = vec![0.0f32; b * max_t_in * FBANK_BINS];
+    let mut feats = vec![FBANK_PAD_VAL; b * max_t_in * FBANK_BINS];
     let mut enc_lengths = Vec::with_capacity(b);
     let mut targets = vec![0i32; b * max_u];
     let padded_u = max_u + context_size;
@@ -531,22 +1011,83 @@ pub fn load_asr_checkpoint<B: PrimBackend>(
 
 // --------------------------------------------------------------------------- Training Loop
 
-/// Summary returned after [`train_zapformer`] completes.
+/// Summary returned after [`train_zapformer`] or [`train_zapformer_mmap`] completes.
 #[derive(Debug, Clone)]
 pub struct TrainReport {
     /// Steps completed.
     pub steps: usize,
-    /// Final total loss (TDT + weighted CTC).
+    /// Final total loss (TDT + weighted CTC + optional EncKD).
     pub final_loss: f32,
     /// Final TDT loss component.
     pub final_tdt_loss: f32,
     /// Final CTC loss component (`0.0` when disabled).
     pub final_ctc_loss: f32,
+    /// Final offline teacher encoder KD loss (`0.0` when disabled).
+    pub final_enc_kd_loss: f32,
     /// Path to the final saved `.safetensors` checkpoint.
     pub final_checkpoint: PathBuf,
+    /// True if stopped cleanly on `COLT_PREEMPT_FILE` cooperative yield (caller exits `75`).
+    pub preempted: bool,
 }
 
-/// Runs a single Zapformer v10 + TDT + CTC forward/backward/AdamW step with cached GPU ops.
+fn should_preempt() -> bool {
+    std::env::var("COLT_PREEMPT_FILE")
+        .ok()
+        .is_some_and(|p| !p.is_empty() && Path::new(&p).exists())
+}
+
+/// Computes masked MSE + Cosine Encoder KD loss between student `enc_out` (`[B, T_out, D_s]`)
+/// and precomputed clean Official Teacher `t_enc` (`[B, T_out, D_t]`).
+fn compute_enc_kd_loss<B: PrimBackend>(
+    s_enc: &Variable<B>,
+    t_enc: &Variable<B>,
+    mask_t: &Variable<B>,
+    enc_adapter: &Linear<B>,
+) -> Result<Variable<B>> {
+    let proj = enc_adapter.forward(s_enc)?; // [B, T_out, D_t]
+    let d_t = t_enc.dims()[2] as f32;
+    let mask_3d = mask_t.unsqueeze(-1)?; // [B, T_out, 1]
+    let denom = mask_t.sum_all()?.clamp(1.0, f32::MAX)?;
+
+    let mse_per_frame = proj
+        .sub(t_enc)?
+        .square()?
+        .sum_dim(-1, false)?
+        .mul_scalar(1.0 / d_t)?;
+    let mse = mse_per_frame.mul(mask_t)?.sum_all()?.div(&denom)?;
+
+    let dot = proj.mul(t_enc)?.sum_dim(-1, false)?;
+    let n_s = proj
+        .square()?
+        .sum_dim(-1, false)?
+        .add_scalar(1e-6)?
+        .sqrt()?;
+    let n_t = t_enc
+        .square()?
+        .sum_dim(-1, false)?
+        .add_scalar(1e-6)?
+        .sqrt()?;
+    let cos_sim = dot.div(&n_s.mul(&n_t)?)?;
+    let cos_loss = cos_sim
+        .mul_scalar(-1.0)?
+        .add_scalar(1.0)?
+        .mul(mask_t)?
+        .sum_all()?
+        .div(&denom)?;
+
+    let _ = mask_3d;
+    Ok(mse.add(&cos_loss)?)
+}
+
+struct EncKdStep<'a, B: PrimBackend> {
+    teacher_enc: &'a Tensor<B>,
+    mask_t: &'a Tensor<B>,
+    adapter: &'a Linear<B>,
+    weight: f32,
+}
+
+/// Runs a single Zapformer v10 + Pruned/Full TDT + CTC + optional Offline EncKD step with cached
+/// GPU ops and optional BF16 Tensor Core autocast.
 fn run_training_step<B: PrimBackend + TrainBackend>(
     dev: &Device<B>,
     model: &ZapformerModel<B>,
@@ -556,12 +1097,15 @@ fn run_training_step<B: PrimBackend + TrainBackend>(
     tdt_cfg: TdtLossConfig,
     ctc_cfg: CtcLossConfig,
     ctc_weight: f32,
+    prune_range: usize,
+    bf16: bool,
+    enc_kd: Option<EncKdStep<'_, B>>,
     chunk_size: usize,
     left_frames: usize,
     opt: &mut AdamW<B>,
     params: &[Parameter<B>],
     grad_clip: f32,
-) -> Result<(f32, f32, f32)> {
+) -> Result<(f32, f32, f32, f32)> {
     opt.zero_grad();
 
     let feats_t = Tensor::from_slice_f32(
@@ -577,50 +1121,93 @@ fn run_training_step<B: PrimBackend + TrainBackend>(
     let enc_lens_t = Tensor::from_slice_i32(dev, &batch.enc_lengths, [batch.batch_size])?;
     let tgt_lens_t = Tensor::from_slice_i32(dev, &batch.target_lengths, [batch.batch_size])?;
 
-    let fwd = model.forward(
-        &feats_v,
-        &padded_targets_t,
-        0,
-        chunk_size,
-        left_frames,
-        qat_ops,
-    )?;
+    let max_t_out = model.output_frames(batch.max_t_in).max(1);
+    let pruned = build_pruned_tdt_offsets(
+        &batch.enc_lengths,
+        &batch.target_lengths,
+        max_t_out,
+        batch.max_u,
+        prune_range,
+    );
+    let (offsets_t, dp_idx_t, s_eff) = if let Some((offs, dp_idx, se)) = pruned {
+        let ot = Tensor::from_slice_i32(dev, &offs, [batch.batch_size, max_t_out])?;
+        let dt = Tensor::from_slice_i32(dev, &dp_idx, [batch.batch_size * max_t_out * se])?;
+        (Some(ot), Some(dt), se)
+    } else {
+        (None, None, batch.max_u + 1)
+    };
 
-    let tdt_loss_var = FusedTdtLossFn::apply(
-        Arc::clone(seq_ops),
-        &fwd.token_logits,
-        fwd.dur_logits.as_ref(),
-        &targets_t,
-        &enc_lens_t,
-        &tgt_lens_t,
-        None,
-        tdt_cfg,
-    )?;
+    let (total_loss_var, tdt_loss_var, ctc_loss_var, enc_kd_var) = {
+        let _amp_guard = bf16.then(|| AutocastGuard::enter(AutocastPolicy::Bf16));
+        let fwd = model.forward_pruned(
+            &feats_v,
+            &padded_targets_t,
+            0,
+            chunk_size,
+            left_frames,
+            qat_ops,
+            dp_idx_t.as_ref().map(|t| (t, s_eff)),
+        )?;
 
-    let (total_loss_var, ctc_loss_var) = if ctc_weight > 0.0
-        && let Some(ref ctc_logits) = fwd.ctc_logits
-    {
-        let cl = FusedCtcLossFn::apply(
+        let tdt_loss_var = FusedTdtLossFn::apply(
             Arc::clone(seq_ops),
-            ctc_logits,
+            &fwd.token_logits,
+            fwd.dur_logits.as_ref(),
             &targets_t,
             &enc_lens_t,
             &tgt_lens_t,
-            ctc_cfg,
+            offsets_t.as_ref(),
+            tdt_cfg,
         )?;
-        let total = tdt_loss_var.add(&cl.mul_scalar(ctc_weight)?)?;
-        (total, Some(cl))
-    } else {
-        (tdt_loss_var.clone(), None)
+
+        let (mut total, ctc_loss_var) = if ctc_weight > 0.0
+            && let Some(ref ctc_logits) = fwd.ctc_logits
+        {
+            let cl = FusedCtcLossFn::apply(
+                Arc::clone(seq_ops),
+                ctc_logits,
+                &targets_t,
+                &enc_lens_t,
+                &tgt_lens_t,
+                ctc_cfg,
+            )?;
+            let sum = tdt_loss_var.add(&cl.mul_scalar(ctc_weight)?)?;
+            (sum, Some(cl))
+        } else {
+            (tdt_loss_var.clone(), None)
+        };
+
+        let enc_kd_var = if let Some(kd_step) = enc_kd
+            && kd_step.weight > 0.0
+        {
+            // Keep EncKD numerically exact in FP32
+            let _fp32_guard = AutocastGuard::enter(AutocastPolicy::Off);
+            let s_enc_f32 = fwd.enc_out.to_dtype(tensa_core::DType::F32)?;
+            let kd = compute_enc_kd_loss(
+                &s_enc_f32,
+                &Variable::constant(kd_step.teacher_enc.clone()),
+                &Variable::constant(kd_step.mask_t.clone()),
+                kd_step.adapter,
+            )?;
+            total = total.add(&kd.mul_scalar(kd_step.weight)?)?;
+            Some(kd)
+        } else {
+            None
+        };
+
+        total.backward()?;
+        (total, tdt_loss_var, ctc_loss_var, enc_kd_var)
     };
 
-    total_loss_var.backward()?;
     if grad_clip > 0.0 {
         let _ = clip_grad_norm(params, grad_clip)
             .map_err(|e| AudioTrainError::InvalidArg(format!("clip_grad_norm: {e}")))?;
     }
     opt.step()
         .map_err(|e| AudioTrainError::InvalidArg(format!("AdamW step: {e}")))?;
+    if bf16 {
+        bump_autocast_epoch();
+    }
 
     let total_val = total_loss_var.data().to_vec_f32()?[0];
     let tdt_val = tdt_loss_var.data().to_vec_f32()?[0];
@@ -628,27 +1215,305 @@ fn run_training_step<B: PrimBackend + TrainBackend>(
         Some(ref cl) => cl.data().to_vec_f32()?[0],
         None => 0.0,
     };
+    let kd_val = match enc_kd_var {
+        Some(ref kd) => kd.data().to_vec_f32()?[0],
+        None => 0.0,
+    };
     if !total_val.is_finite() {
         return Err(AudioTrainError::InvalidArg(format!(
-            "non-finite training loss: total={total_val}, tdt={tdt_val}, ctc={ctc_val}"
+            "non-finite training loss: total={total_val}, tdt={tdt_val}, ctc={ctc_val}, enc_kd={kd_val}"
         )));
     }
-    Ok((total_val, tdt_val, ctc_val))
+    Ok((total_val, tdt_val, ctc_val, kd_val))
 }
 
-/// Runs the Zapformer v10 + TDT + CTC (+ optional QAT) training loop over `samples`.
-///
-/// Emits CTTP v1 `@@colt-metric` JSON lines to stdout on every `cfg.log_every` step and writes
-/// periodic + final `.safetensors` checkpoints under `cfg.out_dir`.
-///
-/// # Errors
-/// Propagates configuration, device, kernel, or I/O errors.
-pub fn train_zapformer<B: PrimBackend + TrainBackend>(
+enum TrainSource<'a> {
+    InMemory {
+        samples: &'a [AsrSample],
+        sorted: Vec<usize>,
+    },
+    Mmap(&'a FbankMmapDataset),
+}
+
+impl TrainSource<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::InMemory { samples, .. } => samples.len(),
+            Self::Mmap(ds) => ds.len(),
+        }
+    }
+
+    fn sorted_indices(&self) -> &[usize] {
+        match self {
+            Self::InMemory { sorted, .. } => sorted,
+            Self::Mmap(ds) => ds.sorted_indices(),
+        }
+    }
+
+    fn sample_batch(
+        &self,
+        batch_size: usize,
+        real_mic_aug: bool,
+        rng: &mut StdRng,
+    ) -> Result<Vec<AsrSample>> {
+        let sorted = self.sorted_indices();
+        let n = sorted.len();
+        let bucket_window = (batch_size * 16).min(n).max(batch_size.min(n));
+        let lo = if n > bucket_window {
+            rng.random_range(0..=(n - bucket_window))
+        } else {
+            0
+        };
+        let hi = (lo + bucket_window).min(n);
+
+        let mut out = Vec::with_capacity(batch_size);
+        for _ in 0..batch_size {
+            let pick = sorted[rng.random_range(lo..hi)];
+            let mut s = match self {
+                Self::InMemory { samples, .. } => samples[pick].clone(),
+                Self::Mmap(ds) => ds.read_sample(pick)?,
+            };
+            if real_mic_aug {
+                let is_speech = !s.targets.is_empty();
+                apply_real_mic_augment(&mut s.feats, s.num_frames, is_speech, rng);
+            }
+            out.push(s);
+        }
+        Ok(out)
+    }
+}
+
+fn run_stage_loop<B: PrimBackend + TrainBackend>(
+    phase: &str,
+    dev: &Device<B>,
+    model: &ZapformerModel<B>,
+    cfg: &ZapformerTrainConfig,
+    source: &TrainSource<'_>,
+    teacher_cache: Option<&TeacherEncCache>,
+    seq_ops: &Arc<SharedSeqLossOps<B>>,
+    qat_ops: Option<&Arc<SharedQatOps<B>>>,
+    tdt_cfg: TdtLossConfig,
+    ctc_cfg: CtcLossConfig,
+    total_steps: usize,
+    base_lr: f32,
+    seed: u64,
+) -> Result<(usize, f32, f32, f32, f32, bool)> {
+    let enc_adapter = match teacher_cache {
+        Some(tc) if cfg.enc_kd_weight > 0.0 => Some(Linear::new(
+            dev,
+            model.cfg.enc_out_dim(),
+            tc.enc_dim,
+            false,
+        )?),
+        _ => None,
+    };
+
+    let mut params = model.trainable_parameters();
+    if let Some(ref adapter) = enc_adapter {
+        let mut amap = BTreeMap::new();
+        adapter.named_parameters("enc_adapter", &mut amap);
+        params.extend(amap.into_values().filter(Parameter::requires_grad));
+    }
+
+    let mut opt = AdamW::new(vec![ParamGroup::new(
+        params.clone(),
+        base_lr,
+        cfg.training.weight_decay,
+    )]);
+
+    let batch_size = cfg.training.batch_size.max(1);
+    let log_every = cfg.log_every.max(1);
+    let save_every = cfg.save_every.max(1);
+    let warmup = cfg.training.warmup_steps.min(total_steps / 5);
+    let mut rng = StdRng::seed_from_u64(seed);
+    let started = Instant::now();
+
+    let mut last_loss = 0.0f32;
+    let mut last_tdt = 0.0f32;
+    let mut last_ctc = 0.0f32;
+    let mut last_kd = 0.0f32;
+    let mut consecutive_nonfinite = 0usize;
+
+    emit_colt_metric(&serde_json::json!({
+        "phase": format!("{phase}_start"),
+        "recipe": cfg.name,
+        "qat_mode": model.qat_mode.scheme_name(),
+        "bf16": cfg.bf16,
+        "prune_range": cfg.prune_range,
+        "real_mic_aug": cfg.real_mic_aug,
+        "teacher_enc_kd": enc_adapter.is_some(),
+        "params": model.param_count(),
+        "samples": source.len(),
+        "total_steps": total_steps,
+    }));
+
+    for step in 0..total_steps {
+        if should_preempt() {
+            let ckpt_dir = std::env::var("COLT_CHECKPOINT_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| cfg.out_dir.join("preempt_ckpt"));
+            let ckpt = ckpt_dir.join(format!("{phase}_step_{:06}.safetensors", step + 1));
+            save_asr_checkpoint(&ckpt, model, step + 1)?;
+            emit_colt_metric(&serde_json::json!({
+                "phase": phase,
+                "step": step + 1,
+                "total_steps": total_steps,
+                "message": "preempted_saved",
+                "checkpoint": ckpt.display().to_string(),
+                "resumable_ready": true,
+            }));
+            return Ok((step + 1, last_loss, last_tdt, last_ctc, last_kd, true));
+        }
+
+        let lr = base_lr * lr_scale(step, total_steps, warmup, cfg.min_lr_ratio);
+        opt.set_lr(lr);
+
+        let owned_batch = source.sample_batch(batch_size, cfg.real_mic_aug, &mut rng)?;
+        let picked: Vec<&AsrSample> = owned_batch.iter().collect();
+        let batch = collate_batch(
+            &picked,
+            cfg.model.context_size,
+            cfg.model.output_downsampling_factor,
+        );
+
+        let max_t_out = model.output_frames(batch.max_t_in).max(1);
+        let teacher_tensors = if let (Some(tc), Some(_)) = (teacher_cache, &enc_adapter) {
+            let mut t_buf = vec![0.0f32; batch.batch_size * max_t_out * tc.enc_dim];
+            let mut m_buf = vec![0.0f32; batch.batch_size * max_t_out];
+            let mut any_valid = false;
+            for (bi, s) in owned_batch.iter().enumerate() {
+                let valid_s = (batch.enc_lengths[bi].max(0) as usize).min(max_t_out);
+                let dst =
+                    &mut t_buf[bi * max_t_out * tc.enc_dim..(bi + 1) * max_t_out * tc.enc_dim];
+                let t_got = tc.read_into(&s.utt_id, valid_s, dst)?;
+                if t_got > 0 {
+                    any_valid = true;
+                    m_buf[bi * max_t_out..bi * max_t_out + t_got].fill(1.0);
+                }
+            }
+            if any_valid {
+                let tt =
+                    Tensor::from_slice_f32(dev, &t_buf, [batch.batch_size, max_t_out, tc.enc_dim])?;
+                let mt = Tensor::from_slice_f32(dev, &m_buf, [batch.batch_size, max_t_out])?;
+                Some((tt, mt))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (chunk_size, left_frames) = if cfg.model.causal && !cfg.model.chunk_size.is_empty() {
+            let cs = cfg.model.chunk_size[rng.random_range(0..cfg.model.chunk_size.len())];
+            let lc = cfg
+                .model
+                .left_context_frames
+                .get(rng.random_range(0..cfg.model.left_context_frames.len().max(1)))
+                .copied()
+                .unwrap_or(-1);
+            if cs <= 0 {
+                (0, 0)
+            } else {
+                (cs as usize, if lc <= 0 { 0 } else { lc as usize })
+            }
+        } else {
+            (0, 0)
+        };
+
+        let enc_kd_arg = match (&teacher_tensors, &enc_adapter) {
+            (Some((tt, mt)), Some(ad)) => Some(EncKdStep {
+                teacher_enc: tt,
+                mask_t: mt,
+                adapter: ad,
+                weight: cfg.enc_kd_weight,
+            }),
+            _ => None,
+        };
+
+        let step_res = run_training_step(
+            dev,
+            model,
+            &batch,
+            seq_ops,
+            qat_ops,
+            tdt_cfg,
+            ctc_cfg,
+            cfg.training.ctc_weight,
+            cfg.prune_range,
+            cfg.bf16,
+            enc_kd_arg,
+            chunk_size,
+            left_frames,
+            &mut opt,
+            &params,
+            cfg.training.grad_clip,
+        );
+        let (loss, tdt_l, ctc_l, kd_l) = match step_res {
+            Ok(v) => {
+                consecutive_nonfinite = 0;
+                v
+            }
+            Err(err) => {
+                consecutive_nonfinite += 1;
+                if consecutive_nonfinite >= 5 {
+                    return Err(err);
+                }
+                tracing::warn!(
+                    step = step + 1,
+                    consec = consecutive_nonfinite,
+                    error = %err,
+                    "skipping unstable training step"
+                );
+                continue;
+            }
+        };
+        last_loss = loss;
+        last_tdt = tdt_l;
+        last_ctc = ctc_l;
+        last_kd = kd_l;
+
+        let step_1 = step + 1;
+        if step == 0 || step_1 % log_every == 0 || step_1 == total_steps {
+            let elapsed = started.elapsed().as_secs_f64().max(1e-6);
+            let steps_per_sec = (step_1 as f64) / elapsed;
+            let eta_secs = ((total_steps - step_1) as f64) / steps_per_sec.max(1e-6);
+            emit_colt_metric(&serde_json::json!({
+                "phase": phase,
+                "step": step_1,
+                "total_steps": total_steps,
+                "progress": (step_1 as f64) / (total_steps as f64),
+                "eta_secs": eta_secs as u64,
+                "lr": lr,
+                "loss": loss,
+                "metrics": {
+                    "tdt": tdt_l,
+                    "ctc": ctc_l,
+                    "enc_kd": kd_l,
+                    "steps_per_sec": (steps_per_sec * 100.0).round() / 100.0,
+                },
+                "qat_mode": model.qat_mode.scheme_name(),
+            }));
+        }
+
+        if step_1 % save_every == 0 && step_1 < total_steps {
+            let ckpt = cfg
+                .out_dir
+                .join(format!("{phase}_step_{step_1:06}.safetensors"));
+            save_asr_checkpoint(&ckpt, model, step_1)?;
+        }
+    }
+
+    Ok((total_steps, last_loss, last_tdt, last_ctc, last_kd, false))
+}
+
+fn train_zapformer_source<B: PrimBackend + TrainBackend>(
     dev: &Device<B>,
     cfg: &ZapformerTrainConfig,
-    samples: &[AsrSample],
+    source: &TrainSource<'_>,
+    teacher_cache: Option<&TeacherEncCache>,
+    vocab_pieces: Option<&[String]>,
 ) -> Result<TrainReport> {
-    if samples.is_empty() {
+    if source.len() == 0 {
         return Err(AudioTrainError::InvalidArg(
             "train_zapformer requires at least 1 training sample".to_owned(),
         ));
@@ -662,9 +1527,15 @@ pub fn train_zapformer<B: PrimBackend + TrainBackend>(
         info!(path = %init_path.display(), loaded, "loaded warm-start checkpoint");
     }
 
-    if cfg.qat_mode != QatMode::None {
+    let two_stage = cfg.qat_steps > 0 && cfg.qat_mode != QatMode::None;
+    let stage1_qat = if two_stage {
+        QatMode::None
+    } else {
+        cfg.qat_mode
+    };
+    if stage1_qat != QatMode::None {
         model.set_qat_mode(
-            cfg.qat_mode,
+            stage1_qat,
             cfg.quantization.vq_k1,
             cfg.quantization.vq_k2,
             cfg.quantization.vq_group,
@@ -696,137 +1567,170 @@ pub fn train_zapformer<B: PrimBackend + TrainBackend>(
         reduction: SeqLossReduction::Mean,
     };
 
-    let params = model.trainable_parameters();
-    let base_lr = cfg.effective_lr();
-    let mut opt = AdamW::new(vec![ParamGroup::new(
-        params.clone(),
-        base_lr,
-        cfg.training.weight_decay,
-    )]);
-
-    let total_steps = cfg.effective_steps();
-    let batch_size = cfg.training.batch_size.max(1);
-    let log_every = cfg.log_every.max(1);
-    let save_every = cfg.save_every.max(1);
-    let mut rng = StdRng::seed_from_u64(cfg.seed);
-    let started = Instant::now();
-
-    let mut last_loss = 0.0f32;
-    let mut last_tdt = 0.0f32;
-    let mut last_ctc = 0.0f32;
-
-    emit_colt_metric(&serde_json::json!({
-        "phase": "train_start",
-        "recipe": cfg.name,
-        "qat_mode": cfg.qat_mode.scheme_name(),
-        "params": model.param_count(),
-        "samples": samples.len(),
-        "total_steps": total_steps,
-    }));
-
-    for step in 0..total_steps {
-        let lr = base_lr
-            * lr_scale(
-                step,
-                total_steps,
-                cfg.training.warmup_steps,
-                cfg.min_lr_ratio,
-            );
-        opt.set_lr(lr);
-
-        let mut picked: Vec<&AsrSample> = Vec::with_capacity(batch_size);
-        for _ in 0..batch_size {
-            let idx = rng.random_range(0..samples.len());
-            picked.push(&samples[idx]);
-        }
-        let batch = collate_batch(
-            &picked,
-            cfg.model.context_size,
-            cfg.model.output_downsampling_factor,
-        );
-
-        let (chunk_size, left_frames) = if cfg.model.causal && !cfg.model.chunk_size.is_empty() {
-            let cs = cfg.model.chunk_size[rng.random_range(0..cfg.model.chunk_size.len())];
-            let lc = cfg
-                .model
-                .left_context_frames
-                .get(rng.random_range(0..cfg.model.left_context_frames.len().max(1)))
-                .copied()
-                .unwrap_or(-1);
-            if cs <= 0 {
-                (0, 0)
-            } else {
-                (cs as usize, if lc <= 0 { 0 } else { lc as usize })
-            }
-        } else {
-            (0, 0)
-        };
-
-        let (loss, tdt_l, ctc_l) = run_training_step(
+    let stage1_steps = cfg.effective_steps();
+    let stage1_lr = if stage1_qat == QatMode::None {
+        cfg.training.base_lr
+    } else {
+        cfg.training.qat_lr
+    };
+    let (s1_done, mut last_loss, mut last_tdt, mut last_ctc, mut last_kd, preempted) =
+        run_stage_loop(
+            if two_stage { "stage1_distill" } else { "train" },
             dev,
             &model,
-            &batch,
+            cfg,
+            source,
+            teacher_cache,
+            &seq_ops,
+            if stage1_qat != QatMode::None {
+                qat_ops.as_ref()
+            } else {
+                None
+            },
+            tdt_cfg,
+            ctc_cfg,
+            stage1_steps,
+            stage1_lr,
+            cfg.seed,
+        )?;
+    if preempted {
+        return Ok(TrainReport {
+            steps: s1_done,
+            final_loss: last_loss,
+            final_tdt_loss: last_tdt,
+            final_ctc_loss: last_ctc,
+            final_enc_kd_loss: last_kd,
+            final_checkpoint: cfg.out_dir.join("preempt_ckpt"),
+            preempted: true,
+        });
+    }
+
+    let mut total_done = s1_done;
+    if two_stage {
+        let s1_ckpt = cfg.out_dir.join("stage1_final.safetensors");
+        save_asr_checkpoint(&s1_ckpt, &model, total_done)?;
+
+        model.set_qat_mode(
+            cfg.qat_mode,
+            cfg.quantization.vq_k1,
+            cfg.quantization.vq_k2,
+            cfg.quantization.vq_group,
+            cfg.seed.wrapping_add(777),
+        )?;
+        let (s2_done, l2, tdt2, ctc2, kd2, preempted2) = run_stage_loop(
+            "stage2_qat",
+            dev,
+            &model,
+            cfg,
+            source,
+            teacher_cache,
             &seq_ops,
             qat_ops.as_ref(),
             tdt_cfg,
             ctc_cfg,
-            cfg.training.ctc_weight,
-            chunk_size,
-            left_frames,
-            &mut opt,
-            &params,
-            cfg.training.grad_clip,
+            cfg.qat_steps,
+            cfg.training.qat_lr,
+            cfg.seed.wrapping_add(1),
         )?;
-        last_loss = loss;
-        last_tdt = tdt_l;
-        last_ctc = ctc_l;
-
-        let step_1 = step + 1;
-        if step == 0 || step_1 % log_every == 0 || step_1 == total_steps {
-            let elapsed = started.elapsed().as_secs_f64().max(1e-6);
-            let steps_per_sec = (step_1 as f64) / elapsed;
-            let eta_sec = ((total_steps - step_1) as f64) / steps_per_sec.max(1e-6);
-            emit_colt_metric(&serde_json::json!({
-                "phase": "train",
-                "step": step_1,
-                "total_steps": total_steps,
-                "progress": (step_1 as f64) / (total_steps as f64),
-                "eta_sec": eta_sec,
-                "lr": lr,
-                "loss": loss,
-                "tdt_loss": tdt_l,
-                "ctc_loss": ctc_l,
-                "qat_mode": cfg.qat_mode.scheme_name(),
-            }));
-        }
-
-        if step_1 % save_every == 0 && step_1 < total_steps {
-            let ckpt = cfg.out_dir.join(format!("step_{step_1:06}.safetensors"));
-            save_asr_checkpoint(&ckpt, &model, step_1)?;
+        last_loss = l2;
+        last_tdt = tdt2;
+        last_ctc = ctc2;
+        last_kd = kd2;
+        total_done += s2_done;
+        if preempted2 {
+            return Ok(TrainReport {
+                steps: total_done,
+                final_loss: last_loss,
+                final_tdt_loss: last_tdt,
+                final_ctc_loss: last_ctc,
+                final_enc_kd_loss: last_kd,
+                final_checkpoint: cfg.out_dir.join("preempt_ckpt"),
+                preempted: true,
+            });
         }
     }
 
     let final_checkpoint = cfg.out_dir.join("final.safetensors");
-    save_asr_checkpoint(&final_checkpoint, &model, total_steps)?;
+    save_asr_checkpoint(&final_checkpoint, &model, total_done)?;
+
+    if let Some(ref tzf_out) = cfg.export_tzf {
+        let fmt = if cfg.format.eq_ignore_ascii_case("TZF8")
+            || cfg.model.tied_output_embed
+            || cfg.qat_mode.requires_tzf8()
+        {
+            ExportFormat::Tzf8
+        } else {
+            ExportFormat::Tzf7
+        };
+        let pieces = vocab_pieces.map(ToOwned::to_owned).unwrap_or_default();
+        let mut opts = TzfExportOptions::new(fmt, cfg.qat_mode, pieces);
+        opts.vq_k1 = cfg.quantization.vq_k1;
+        opts.vq_k2 = cfg.quantization.vq_k2;
+        opts.vq_group = cfg.quantization.vq_group;
+        let rep = export_model_to_tzf(&model, tzf_out, &opts)?;
+        info!(
+            out = %tzf_out.display(),
+            bytes = rep.total_bytes,
+            vq = rep.num_vq_tensors,
+            verify_frames = rep.verify_frames,
+            "exported & verified TZF archive directly after tensa training"
+        );
+    }
 
     emit_colt_metric(&serde_json::json!({
         "phase": "train_done",
-        "step": total_steps,
-        "total_steps": total_steps,
+        "step": total_done,
+        "total_steps": total_done,
         "progress": 1.0,
         "loss": last_loss,
-        "tdt_loss": last_tdt,
-        "ctc_loss": last_ctc,
+        "metrics": {
+            "tdt": last_tdt,
+            "ctc": last_ctc,
+            "enc_kd": last_kd,
+        },
         "checkpoint": final_checkpoint.display().to_string(),
     }));
 
     Ok(TrainReport {
-        steps: total_steps,
+        steps: total_done,
         final_loss: last_loss,
         final_tdt_loss: last_tdt,
         final_ctc_loss: last_ctc,
+        final_enc_kd_loss: last_kd,
         final_checkpoint,
+        preempted: false,
     })
+}
+
+/// Runs the Zapformer v10 + TDT + CTC (+ optional QAT) training loop over in-memory `samples`.
+///
+/// # Errors
+/// Propagates configuration, device, kernel, or I/O errors.
+pub fn train_zapformer<B: PrimBackend + TrainBackend>(
+    dev: &Device<B>,
+    cfg: &ZapformerTrainConfig,
+    samples: &[AsrSample],
+) -> Result<TrainReport> {
+    let mut sorted: Vec<usize> = (0..samples.len()).collect();
+    sorted.sort_by_key(|&i| samples[i].num_frames);
+    let src = TrainSource::InMemory { samples, sorted };
+    train_zapformer_source(dev, cfg, &src, None, None)
+}
+
+/// Runs the Zapformer v10 + Pruned TDT + CTC + optional Offline Official-Teacher `EncKD` +
+/// optional Stage-2 3-bit 4D-RVQ QAT training loop directly over a float16 memmap Fbank cache.
+///
+/// # Errors
+/// Propagates configuration, device, kernel, or I/O errors.
+pub fn train_zapformer_mmap<B: PrimBackend + TrainBackend>(
+    dev: &Device<B>,
+    cfg: &ZapformerTrainConfig,
+    dataset: &FbankMmapDataset,
+    teacher_cache: Option<&TeacherEncCache>,
+    vocab_pieces: Option<&[String]>,
+) -> Result<TrainReport> {
+    let src = TrainSource::Mmap(dataset);
+    train_zapformer_source(dev, cfg, &src, teacher_cache, vocab_pieces)
 }
 
 // --------------------------------------------------------------------------- Built-in Smoke Test
@@ -870,6 +1774,7 @@ fn synth_smoke_samples(vocab_size: usize) -> Vec<AsrSample> {
             let feats = fbank.frames(&pcm, 0, nf);
             let targets = vec![1, (2 + i as u32).min(max_tok), (3 + i as u32).min(max_tok)];
             AsrSample {
+                utt_id: format!("smoke_{i}"),
                 feats,
                 num_frames: nf,
                 targets,
@@ -908,7 +1813,7 @@ fn smoke_test_on_device<B: PrimBackend + TrainBackend>(
     let mut model = ZapformerModel::new(dev, cfg.model.clone())?;
     let fp32_params = model.trainable_parameters();
     let mut fp32_opt = AdamW::new(vec![ParamGroup::new(fp32_params.clone(), 1e-3, 0.01)]);
-    let (fp32_loss, fp32_tdt, fp32_ctc) = run_training_step(
+    let (fp32_loss, fp32_tdt, fp32_ctc, _) = run_training_step(
         dev,
         &model,
         &batch,
@@ -917,6 +1822,9 @@ fn smoke_test_on_device<B: PrimBackend + TrainBackend>(
         tdt_cfg,
         ctc_cfg,
         0.25,
+        2,
+        false,
+        None,
         4,
         8,
         &mut fp32_opt,
@@ -928,7 +1836,7 @@ fn smoke_test_on_device<B: PrimBackend + TrainBackend>(
     model.set_qat_mode(QatMode::Int4Group64, 16, 0, 0, 42)?;
     let int4_params = model.trainable_parameters();
     let mut int4_opt = AdamW::new(vec![ParamGroup::new(int4_params.clone(), 5e-4, 0.01)]);
-    let (int4_qat_loss, _, _) = run_training_step(
+    let (int4_qat_loss, _, _, _) = run_training_step(
         dev,
         &model,
         &batch,
@@ -937,6 +1845,9 @@ fn smoke_test_on_device<B: PrimBackend + TrainBackend>(
         tdt_cfg,
         ctc_cfg,
         0.25,
+        0,
+        false,
+        None,
         0,
         0,
         &mut int4_opt,
@@ -961,7 +1872,7 @@ fn smoke_test_on_device<B: PrimBackend + TrainBackend>(
     vq_model.set_qat_mode(QatMode::Vq4d2Bit, 16, 0, 0, 100)?;
     let vq_params = vq_model.trainable_parameters();
     let mut vq_opt = AdamW::new(vec![ParamGroup::new(vq_params.clone(), 5e-4, 0.01)]);
-    let (vq2_qat_loss, _, _) = run_training_step(
+    let (vq2_qat_loss, _, _, _) = run_training_step(
         dev,
         &vq_model,
         &batch,
@@ -970,6 +1881,9 @@ fn smoke_test_on_device<B: PrimBackend + TrainBackend>(
         tdt_cfg,
         ctc_cfg,
         0.25,
+        2,
+        false,
+        None,
         0,
         0,
         &mut vq_opt,
@@ -991,7 +1905,7 @@ fn smoke_test_on_device<B: PrimBackend + TrainBackend>(
     vq_model.set_qat_mode(QatMode::Rvq4d3Bit, 16, 8, 0, 200)?;
     let rvq_params = vq_model.trainable_parameters();
     let mut rvq_opt = AdamW::new(vec![ParamGroup::new(rvq_params.clone(), 5e-4, 0.01)]);
-    let (rvq3_qat_loss, _, _) = run_training_step(
+    let (rvq3_qat_loss, _, _, _) = run_training_step(
         dev,
         &vq_model,
         &batch,
@@ -1000,6 +1914,9 @@ fn smoke_test_on_device<B: PrimBackend + TrainBackend>(
         tdt_cfg,
         ctc_cfg,
         0.25,
+        2,
+        false,
+        None,
         0,
         0,
         &mut rvq_opt,
@@ -1173,6 +2090,151 @@ mod tests {
         assert!(rep.tzf7_bytes > 0);
         assert!(rep.tzf8_vq_bytes > 0);
         assert!(rep.tzf8_rvq_bytes > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn mmap_fbank_teacher_enckd_pruned_tdt_two_stage_and_tzf_export() -> Result<()> {
+        // 1. IEEE-754 half-precision exactness check
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+        assert_eq!(f16_to_f32(0x3c00), 1.0);
+        assert_eq!(f16_to_f32(0xbc00), -1.0);
+        assert!((f16_to_f32(0xcbf9) - (-15.945_312_5)).abs() < 1e-2);
+
+        let dir = tempfile::tempdir()?;
+        let cache_dir = dir.path().join("fbank_cache");
+        let teacher_dir = dir.path().join("teacher_cache");
+        fs::create_dir_all(&cache_dir)?;
+        fs::create_dir_all(&teacher_dir)?;
+
+        // Write 2 speech + 1 silence utterances into float16 fbank cache + teacher enc cache
+        let f32_to_f16 = |x: f32| -> u16 {
+            let bits = x.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+            let mant = (bits >> 13) & 0x03ff;
+            if exp <= 0 {
+                sign
+            } else if exp >= 31 {
+                sign | 0x7c00
+            } else {
+                sign | ((exp as u16) << 10) | (mant as u16)
+            }
+        };
+
+        let samples = synth_smoke_samples(16);
+        let mut fbank_bytes = Vec::new();
+        let mut entries = Vec::new();
+        let mut train_tokens: Vec<Vec<u32>> = Vec::new();
+        let mut frame_off = 0usize;
+
+        let teacher_dim = 48usize;
+        let mut t_bytes = Vec::new();
+        let mut t_entries = serde_json::Map::new();
+        let mut t_off = 0usize;
+
+        for (i, s) in samples.iter().enumerate() {
+            for &v in &s.feats {
+                fbank_bytes.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+            }
+            entries.push(serde_json::json!([
+                s.utt_id,
+                "zh",
+                s.text,
+                frame_off,
+                s.num_frames
+            ]));
+            train_tokens.push(s.targets.clone());
+            frame_off += s.num_frames;
+
+            let t_out = ((s.num_frames - 7) / 2).div_ceil(2);
+            for k in 0..(t_out * teacher_dim) {
+                let v = ((i as f32 + 1.0) * 0.1) * ((k % 7) as f32 - 3.0);
+                t_bytes.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+            }
+            t_entries.insert(s.utt_id.clone(), serde_json::json!([t_off, t_out]));
+            t_off += t_out;
+        }
+        // Silence utterance
+        let sil_frames = 25usize;
+        for _ in 0..(sil_frames * FBANK_BINS) {
+            fbank_bytes.extend_from_slice(&f32_to_f16(FBANK_PAD_VAL).to_le_bytes());
+        }
+        entries.push(serde_json::json!([
+            "sil_0", "silence", "", frame_off, sil_frames
+        ]));
+        train_tokens.push(Vec::new());
+        frame_off += sil_frames;
+
+        fs::write(cache_dir.join("train_fbank.f16"), &fbank_bytes)?;
+        fs::write(
+            cache_dir.join("index.json"),
+            serde_json::to_string(&serde_json::json!({
+                "train": { "total_frames": frame_off, "entries": entries },
+                "eval": { "total_frames": 0, "entries": [] }
+            }))
+            .map_err(|e| AudioTrainError::InvalidArg(format!("index json: {e}")))?,
+        )?;
+        fs::write(
+            cache_dir.join("train_tokens.json"),
+            serde_json::to_string(&train_tokens)
+                .map_err(|e| AudioTrainError::InvalidArg(format!("tokens json: {e}")))?,
+        )?;
+        fs::write(teacher_dir.join("train_teacher_enc.f16"), &t_bytes)?;
+        fs::write(
+            teacher_dir.join("teacher_enc_index.json"),
+            serde_json::to_string(&serde_json::json!({
+                "enc_dim": teacher_dim,
+                "total_frames": t_off,
+                "entries": t_entries,
+            }))
+            .map_err(|e| AudioTrainError::InvalidArg(format!("teacher index json: {e}")))?,
+        )?;
+
+        let pieces = default_vocab_pieces(16);
+        let vocab = AsrVocab::from_pieces(pieces.clone())?;
+        let ds = load_fbank_mmap_dataset(&cache_dir, &vocab)?;
+        assert_eq!(ds.len(), 3);
+        let tc = TeacherEncCache::open(&teacher_dir)?;
+        assert_eq!(tc.enc_dim, teacher_dim);
+
+        let dev = Device::new(Arc::new(CpuContext::new()))?;
+        let mut cfg = ZapformerTrainConfig::preset_tiny_smoke();
+        cfg.model.tied_output_embed = true;
+        cfg.qat_mode = QatMode::Rvq4d3Bit;
+        cfg.quantization.vq_k1 = 16;
+        cfg.quantization.vq_k2 = 8;
+        cfg.steps = 2;
+        cfg.qat_steps = 1;
+        cfg.prune_range = 2;
+        cfg.real_mic_aug = true;
+        cfg.enc_kd_weight = 1.0;
+        cfg.out_dir = dir.path().join("run_mmap");
+        let tzf_out = dir.path().join("run_mmap/out.tzf");
+        cfg.export_tzf = Some(tzf_out.clone());
+
+        let rep = train_zapformer_mmap(&dev, &cfg, &ds, Some(&tc), Some(&pieces))?;
+        assert_eq!(rep.steps, 3);
+        assert!(!rep.preempted);
+        assert!(rep.final_loss.is_finite());
+        assert!(rep.final_enc_kd_loss.is_finite());
+        assert!(tzf_out.is_file());
+
+        // Also exercise BF16 autocast + Pruned TDT + EncKD on Metal GPU when on macOS!
+        #[cfg(target_os = "macos")]
+        {
+            let metal_dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
+            let mut mcfg = cfg;
+            mcfg.bf16 = true;
+            mcfg.steps = 1;
+            mcfg.qat_steps = 1;
+            mcfg.out_dir = dir.path().join("run_mmap_metal_bf16");
+            mcfg.export_tzf = None;
+            let mrep = train_zapformer_mmap(&metal_dev, &mcfg, &ds, Some(&tc), Some(&pieces))?;
+            assert_eq!(mrep.steps, 2);
+            assert!(mrep.final_loss.is_finite());
+            assert!(mrep.final_enc_kd_loss.is_finite());
+        }
         Ok(())
     }
 }

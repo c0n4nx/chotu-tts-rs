@@ -1,6 +1,12 @@
 //! Zero-`libm` compact math and `#![forbid(unsafe_code)]` `wasm32::simd128` linear/quantized
 //! kernels (FP32, INT8, INT4 group-quantized, 4D-VQ, and 4D-RVQ).
 
+#[cfg(all(
+    target_arch = "wasm32",
+    target_feature = "simd128",
+    target_feature = "relaxed-simd"
+))]
+use core::arch::wasm32::f32x4_relaxed_madd;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{
     f32x4, f32x4_abs, f32x4_add, f32x4_convert_i32x4, f32x4_div, f32x4_extract_lane, f32x4_gt,
@@ -13,6 +19,31 @@ use core::f32::consts::{FRAC_2_PI, LN_2, LOG2_E, SQRT_2};
 #[must_use]
 pub const fn is_wasm_simd_enabled() -> bool {
     cfg!(all(target_arch = "wasm32", target_feature = "simd128"))
+}
+
+/// Returns `true` when compiled with WebAssembly `relaxed-simd` (hardware FMA) enabled.
+#[must_use]
+pub const fn is_wasm_relaxed_simd_enabled() -> bool {
+    cfg!(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        target_feature = "relaxed-simd"
+    ))
+}
+
+/// 4-wide fused multiply-add `a * b + acc` using hardware `f32x4.relaxed_madd` when compiled
+/// with `+relaxed-simd`, falling back to `f32x4_add(acc, f32x4_mul(a, b))` on baseline `simd128`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn fma_x4(a: v128, b: v128, acc: v128) -> v128 {
+    #[cfg(target_feature = "relaxed-simd")]
+    {
+        f32x4_relaxed_madd(a, b, acc)
+    }
+    #[cfg(not(target_feature = "relaxed-simd"))]
+    {
+        f32x4_add(acc, f32x4_mul(a, b))
+    }
 }
 
 /// Compact `exp(x)` accurate to `< 5e-7` without linking `libm::expf`.
@@ -143,15 +174,12 @@ fn exp_fast_x4(x: v128) -> v128 {
         f32x4_mul(kf, f32x4_splat(3.194_618_3e-5)),
     );
     let one = f32x4_splat(1.0);
-    let mut poly = f32x4_add(
-        f32x4_splat(0.008_333_334),
-        f32x4_mul(r, f32x4_splat(0.001_388_888_9)),
-    );
-    poly = f32x4_add(f32x4_splat(0.041_666_668), f32x4_mul(r, poly));
-    poly = f32x4_add(f32x4_splat(0.166_666_67), f32x4_mul(r, poly));
-    poly = f32x4_add(f32x4_splat(0.5), f32x4_mul(r, poly));
-    poly = f32x4_add(one, f32x4_mul(r, poly));
-    poly = f32x4_add(one, f32x4_mul(r, poly));
+    let mut poly = fma_x4(r, f32x4_splat(0.001_388_888_9), f32x4_splat(0.008_333_334));
+    poly = fma_x4(r, poly, f32x4_splat(0.041_666_668));
+    poly = fma_x4(r, poly, f32x4_splat(0.166_666_67));
+    poly = fma_x4(r, poly, f32x4_splat(0.5));
+    poly = fma_x4(r, poly, one);
+    poly = fma_x4(r, poly, one);
     let pow2 = i32x4_shl(i32x4_add(k, i32x4_splat(127)), 23);
     f32x4_mul(poly, pow2)
 }
@@ -167,14 +195,11 @@ fn softplus_x4(x: v128) -> v128 {
     let e_add = v128_bitselect(f32x4_splat(LN_2), f32x4_splat(0.0), gt);
     let t = f32x4_div(f32x4_sub(m, one), f32x4_add(m, one));
     let t2 = f32x4_mul(t, t);
-    let mut poly = f32x4_add(
-        f32x4_splat(0.142_857_15),
-        f32x4_mul(t2, f32x4_splat(0.111_111_11)),
-    );
-    poly = f32x4_add(f32x4_splat(0.2), f32x4_mul(t2, poly));
-    poly = f32x4_add(f32x4_splat(0.333_333_34), f32x4_mul(t2, poly));
-    poly = f32x4_add(one, f32x4_mul(t2, poly));
-    let ln_y = f32x4_add(e_add, f32x4_mul(f32x4_mul(f32x4_splat(2.0), t), poly));
+    let mut poly = fma_x4(t2, f32x4_splat(0.111_111_11), f32x4_splat(0.142_857_15));
+    poly = fma_x4(t2, poly, f32x4_splat(0.2));
+    poly = fma_x4(t2, poly, f32x4_splat(0.333_333_34));
+    poly = fma_x4(t2, poly, one);
+    let ln_y = fma_x4(f32x4_mul(f32x4_splat(2.0), t), poly, e_add);
     f32x4_add(f32x4_max(x, f32x4_splat(0.0)), ln_y)
 }
 
@@ -408,7 +433,7 @@ pub fn sum_sq_diff_f32(a: &[f32], b: &[f32]) -> f32 {
                 f32x4(av[0], av[1], av[2], av[3]),
                 f32x4(bv[0], bv[1], bv[2], bv[3]),
             );
-            acc = f32x4_add(acc, f32x4_mul(d, d));
+            acc = fma_x4(d, d, acc);
         }
         let mut sum = f32x4_extract_lane::<0>(acc)
             + f32x4_extract_lane::<1>(acc)
@@ -717,7 +742,7 @@ pub fn sum_sq(a: &[f32]) -> f32 {
         let mut acc = f32x4_splat(0.0);
         for &c in chunks {
             let v = f32x4(c[0], c[1], c[2], c[3]);
-            acc = f32x4_add(acc, f32x4_mul(v, v));
+            acc = fma_x4(v, v, acc);
         }
         let mut sum = f32x4_extract_lane::<0>(acc)
             + f32x4_extract_lane::<1>(acc)
@@ -758,7 +783,7 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
         for (&av, &bv) in ac.iter().zip(bc.iter()) {
             let va = f32x4(av[0], av[1], av[2], av[3]);
             let vb = f32x4(bv[0], bv[1], bv[2], bv[3]);
-            acc = f32x4_add(acc, f32x4_mul(va, vb));
+            acc = fma_x4(va, vb, acc);
         }
         let mut sum = f32x4_extract_lane::<0>(acc)
             + f32x4_extract_lane::<1>(acc)
@@ -798,11 +823,7 @@ pub fn axpy_f32(dst: &mut [f32], src: &[f32], alpha: f32) {
         for (d, s) in dc.iter_mut().zip(sc.iter()) {
             let dv = f32x4(d[0], d[1], d[2], d[3]);
             let sv = f32x4(s[0], s[1], s[2], s[3]);
-            let r = f32x4_add(dv, f32x4_mul(av, sv));
-            d[0] = f32x4_extract_lane::<0>(r);
-            d[1] = f32x4_extract_lane::<1>(r);
-            d[2] = f32x4_extract_lane::<2>(r);
-            d[3] = f32x4_extract_lane::<3>(r);
+            store_v4(d, fma_x4(av, sv, dv));
         }
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -862,7 +883,7 @@ pub fn fma_slice_f32(dst: &mut [f32], a: &[f32], b: &[f32]) {
             let dv = f32x4(dc[i][0], dc[i][1], dc[i][2], dc[i][3]);
             let av = f32x4(ac[i][0], ac[i][1], ac[i][2], ac[i][3]);
             let bv = f32x4(bc[i][0], bc[i][1], bc[i][2], bc[i][3]);
-            store_v4(&mut dc[i], f32x4_add(dv, f32x4_mul(av, bv)));
+            store_v4(&mut dc[i], fma_x4(av, bv, dv));
         }
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -941,13 +962,13 @@ fn dot4x1_f32(w0: &[f32], w1: &[f32], w2: &[f32], w3: &[f32], x: &[f32]) -> [f32
             let v = xc[i];
             let vx = f32x4(v[0], v[1], v[2], v[3]);
             let w = wc0[i];
-            a0 = f32x4_add(a0, f32x4_mul(f32x4(w[0], w[1], w[2], w[3]), vx));
+            a0 = fma_x4(f32x4(w[0], w[1], w[2], w[3]), vx, a0);
             let w = wc1[i];
-            a1 = f32x4_add(a1, f32x4_mul(f32x4(w[0], w[1], w[2], w[3]), vx));
+            a1 = fma_x4(f32x4(w[0], w[1], w[2], w[3]), vx, a1);
             let w = wc2[i];
-            a2 = f32x4_add(a2, f32x4_mul(f32x4(w[0], w[1], w[2], w[3]), vx));
+            a2 = fma_x4(f32x4(w[0], w[1], w[2], w[3]), vx, a2);
             let w = wc3[i];
-            a3 = f32x4_add(a3, f32x4_mul(f32x4(w[0], w[1], w[2], w[3]), vx));
+            a3 = fma_x4(f32x4(w[0], w[1], w[2], w[3]), vx, a3);
         }
         let hs = |v| {
             f32x4_extract_lane::<0>(v)
@@ -1074,31 +1095,31 @@ fn dot4x4_f32(
 
             let w = wc0[i];
             let vw = f32x4(w[0], w[1], w[2], w[3]);
-            a00 = f32x4_add(a00, f32x4_mul(vw, vx0));
-            a01 = f32x4_add(a01, f32x4_mul(vw, vx1));
-            a02 = f32x4_add(a02, f32x4_mul(vw, vx2));
-            a03 = f32x4_add(a03, f32x4_mul(vw, vx3));
+            a00 = fma_x4(vw, vx0, a00);
+            a01 = fma_x4(vw, vx1, a01);
+            a02 = fma_x4(vw, vx2, a02);
+            a03 = fma_x4(vw, vx3, a03);
 
             let w = wc1[i];
             let vw = f32x4(w[0], w[1], w[2], w[3]);
-            a10 = f32x4_add(a10, f32x4_mul(vw, vx0));
-            a11 = f32x4_add(a11, f32x4_mul(vw, vx1));
-            a12 = f32x4_add(a12, f32x4_mul(vw, vx2));
-            a13 = f32x4_add(a13, f32x4_mul(vw, vx3));
+            a10 = fma_x4(vw, vx0, a10);
+            a11 = fma_x4(vw, vx1, a11);
+            a12 = fma_x4(vw, vx2, a12);
+            a13 = fma_x4(vw, vx3, a13);
 
             let w = wc2[i];
             let vw = f32x4(w[0], w[1], w[2], w[3]);
-            a20 = f32x4_add(a20, f32x4_mul(vw, vx0));
-            a21 = f32x4_add(a21, f32x4_mul(vw, vx1));
-            a22 = f32x4_add(a22, f32x4_mul(vw, vx2));
-            a23 = f32x4_add(a23, f32x4_mul(vw, vx3));
+            a20 = fma_x4(vw, vx0, a20);
+            a21 = fma_x4(vw, vx1, a21);
+            a22 = fma_x4(vw, vx2, a22);
+            a23 = fma_x4(vw, vx3, a23);
 
             let w = wc3[i];
             let vw = f32x4(w[0], w[1], w[2], w[3]);
-            a30 = f32x4_add(a30, f32x4_mul(vw, vx0));
-            a31 = f32x4_add(a31, f32x4_mul(vw, vx1));
-            a32 = f32x4_add(a32, f32x4_mul(vw, vx2));
-            a33 = f32x4_add(a33, f32x4_mul(vw, vx3));
+            a30 = fma_x4(vw, vx0, a30);
+            a31 = fma_x4(vw, vx1, a31);
+            a32 = fma_x4(vw, vx2, a32);
+            a33 = fma_x4(vw, vx3, a33);
         }
 
         let hs = |v| {
@@ -2722,41 +2743,41 @@ fn dot4x1_vq4_g0(
                     let u = c1[usize::from(i1_0[blk])];
                     let v = c2[usize::from(byte & 0x0f)];
                     let w = f32x4_add(f32x4(u[0], u[1], u[2], u[3]), f32x4(v[0], v[1], v[2], v[3]));
-                    a0 = f32x4_add(a0, f32x4_mul(w, vx0));
+                    a0 = fma_x4(w, vx0, a0);
                     let u = c1[usize::from(i1_0[blk + 1])];
                     let v = c2[usize::from(byte >> 4)];
                     let w = f32x4_add(f32x4(u[0], u[1], u[2], u[3]), f32x4(v[0], v[1], v[2], v[3]));
-                    a0 = f32x4_add(a0, f32x4_mul(w, vx1));
+                    a0 = fma_x4(w, vx1, a0);
 
                     let byte = i2_1[bi];
                     let u = c1[usize::from(i1_1[blk])];
                     let v = c2[usize::from(byte & 0x0f)];
                     let w = f32x4_add(f32x4(u[0], u[1], u[2], u[3]), f32x4(v[0], v[1], v[2], v[3]));
-                    a1 = f32x4_add(a1, f32x4_mul(w, vx0));
+                    a1 = fma_x4(w, vx0, a1);
                     let u = c1[usize::from(i1_1[blk + 1])];
                     let v = c2[usize::from(byte >> 4)];
                     let w = f32x4_add(f32x4(u[0], u[1], u[2], u[3]), f32x4(v[0], v[1], v[2], v[3]));
-                    a1 = f32x4_add(a1, f32x4_mul(w, vx1));
+                    a1 = fma_x4(w, vx1, a1);
 
                     let byte = i2_2[bi];
                     let u = c1[usize::from(i1_2[blk])];
                     let v = c2[usize::from(byte & 0x0f)];
                     let w = f32x4_add(f32x4(u[0], u[1], u[2], u[3]), f32x4(v[0], v[1], v[2], v[3]));
-                    a2 = f32x4_add(a2, f32x4_mul(w, vx0));
+                    a2 = fma_x4(w, vx0, a2);
                     let u = c1[usize::from(i1_2[blk + 1])];
                     let v = c2[usize::from(byte >> 4)];
                     let w = f32x4_add(f32x4(u[0], u[1], u[2], u[3]), f32x4(v[0], v[1], v[2], v[3]));
-                    a2 = f32x4_add(a2, f32x4_mul(w, vx1));
+                    a2 = fma_x4(w, vx1, a2);
 
                     let byte = i2_3[bi];
                     let u = c1[usize::from(i1_3[blk])];
                     let v = c2[usize::from(byte & 0x0f)];
                     let w = f32x4_add(f32x4(u[0], u[1], u[2], u[3]), f32x4(v[0], v[1], v[2], v[3]));
-                    a3 = f32x4_add(a3, f32x4_mul(w, vx0));
+                    a3 = fma_x4(w, vx0, a3);
                     let u = c1[usize::from(i1_3[blk + 1])];
                     let v = c2[usize::from(byte >> 4)];
                     let w = f32x4_add(f32x4(u[0], u[1], u[2], u[3]), f32x4(v[0], v[1], v[2], v[3]));
-                    a3 = f32x4_add(a3, f32x4_mul(w, vx1));
+                    a3 = fma_x4(w, vx1, a3);
 
                     blk += 2;
                 }

@@ -35,22 +35,22 @@ rand = "0.9"
 safetensors = "0.8.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
-tensa-audio-train = "0.18.0"
-tensa-autograd = "0.18.0"
-tensa-core = "0.18.0"
-tensa-cpu = "0.18.0"
-tensa-nn = "0.18.0"
-tensa-ops = "0.18.0"
-tensa-optim = "0.18.0"
-tensa-tensor = "0.18.0"
+tensa-audio-train = "0.20.0"
+tensa-autograd = "0.20.0"
+tensa-core = "0.20.0"
+tensa-cpu = "0.20.0"
+tensa-nn = "0.20.0"
+tensa-ops = "0.20.0"
+tensa-optim = "0.20.0"
+tensa-tensor = "0.20.0"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-tensa-metal = "0.18.0"
+tensa-metal = "0.20.0"
 
 [dependencies.tensa-cuda]
-version = "0.18.0"
+version = "0.20.0"
 optional = true
 
 [dev-dependencies]

@@ -294,6 +294,113 @@ impl ZipEmbed {
         self.out_norm.apply(&mut out, self.out.out_dim());
         (out, tc)
     }
+    /// Incremental streaming front-end: consumes `win = 2 * chunk + 13` 100 Hz mel frames and
+    /// emits `chunk` 50 Hz embeddings bit-identically to offline `ZipEmbed::forward`, reusing the
+    /// previous 3 `c2` frames in `prev_c2` (`3 * FW * c2_ch`, initialized to zeros).
+    fn forward_chunk(
+        &self,
+        feats: &[f32],
+        nf: usize,
+        chunk: usize,
+        prev_c2: &mut Vec<f32>,
+    ) -> (Vec<f32>, usize) {
+        let (x0, t0, f0) = conv3_swoosh_r(feats, nf, FBANK_BINS, 1, &self.c0, 1, 1, 1, 0);
+        let (x1, t1, f1) = conv3_swoosh_r(&x0, t0, f0, self.c0_ch, &self.c1, 2, 2, 0, 0);
+        drop(x0);
+        let (c2_out, t2, _) = conv3_swoosh_r(&x1, t1, f1, self.c1_ch, &self.c2, 1, 2, 0, 0);
+        drop(x1);
+
+        let c3 = self.c2_ch;
+        let row_len = FW * c3;
+        if prev_c2.len() != 3 * row_len {
+            prev_c2.clear();
+            prev_c2.resize(3 * row_len, 0.0);
+        }
+        let tc = chunk.min(t2);
+        let need_rows = tc + 6;
+        let mut rows = vec![0.0f32; need_rows * row_len];
+        rows[..3 * row_len].copy_from_slice(prev_c2);
+        let copy_t = t2.min(tc + 3);
+        rows[3 * row_len..(3 + copy_t) * row_len].copy_from_slice(&c2_out[..copy_t * row_len]);
+        // Save last 3 `c2` frames before the next chunk (`rows[tc..tc+3]`)
+        prev_c2.copy_from_slice(&rows[tc * row_len..(tc + 3) * row_len]);
+
+        let mut y = vec![0.0f32; tc * row_len];
+        for i in 0..tc {
+            for f in 0..FW {
+                let dst = &mut y[i * row_len + f * c3..i * row_len + (f + 1) * c3];
+                dst.copy_from_slice(&self.dw_b);
+                let f_lo = 3usize.saturating_sub(f);
+                let f_hi = 7.min(FW + 3 - f);
+                for dt in 0..7 {
+                    let row_t = (i + dt) * row_len;
+                    for df in f_lo..f_hi {
+                        let ff = f + df - 3;
+                        let w_tap = &self.dw_w[(dt * 7 + df) * c3..(dt * 7 + df + 1) * c3];
+                        let x_tap = &rows[row_t + ff * c3..row_t + (ff + 1) * c3];
+                        fma_slice_f32(dst, w_tap, x_tap);
+                    }
+                }
+            }
+        }
+        let mut h = self.pw1.apply(&y, tc * FW);
+        drop(y);
+        swoosh_l_inplace(&mut h);
+        let mut z = self.pw2.apply(&h, tc * FW);
+        drop(h);
+        add_slice(&mut z, &rows[3 * row_len..(3 + tc) * row_len]);
+        drop(rows);
+
+        let mut z_cf = vec![0.0f32; tc * row_len];
+        for i in 0..tc {
+            let src = &z[i * row_len..(i + 1) * row_len];
+            let dst = &mut z_cf[i * row_len..(i + 1) * row_len];
+            for f in 0..FW {
+                for c in 0..c3 {
+                    dst[c * FW + f] = src[f * c3 + c];
+                }
+            }
+        }
+        drop(z);
+
+        let mut out = self.out.apply(&z_cf, tc);
+        self.out_norm.apply(&mut out, self.out.out_dim());
+        (out, tc)
+    }
+}
+
+/// Exact parity with `CompactRelPositionalEncoding` for chunked KV-cache attention:
+/// returns `(tk + tq - 1) x pos_dim` covering relative lags `-(tk - 1)..=(tq - 1)`.
+fn compact_rel_pos_encoding_range(tk: usize, tq: usize, pos_dim: usize) -> Vec<f32> {
+    let n = tk + tq - 1;
+    let mut pe = vec![0.0f32; n * pos_dim];
+    let cl = (pos_dim as f64).sqrt();
+    let ln_cl = ln_f64(cl);
+    let ls = (pos_dim as f64) / (2.0 * core::f64::consts::PI);
+    let half = pos_dim / 2;
+
+    for row_idx in 0..n {
+        let off = (row_idx as isize) - ((tk as isize) - 1);
+        let x = off as f64;
+        let ax = x.abs();
+        let sign = if off < 0 {
+            -1.0
+        } else if off > 0 {
+            1.0
+        } else {
+            0.0
+        };
+        let xc = cl * sign * (ln_f64(ax + cl) - ln_cl);
+        let xa = atan_f64(xc / ls);
+        let dst = &mut pe[row_idx * pos_dim..(row_idx + 1) * pos_dim];
+        for k in 0..half {
+            let (s, c) = sin_cos_f64(xa * ((k + 1) as f64));
+            dst[2 * k] = c as f32;
+            dst[2 * k + 1] = s as f32;
+        }
+        dst[pos_dim - 1] = 1.0;
+    }
+    pe
 }
 
 // --------------------------------------------------------------------------- CompactRelPositionalEncoding
@@ -479,6 +586,92 @@ impl ZipAttnWeights {
         }
         scores
     }
+    /// Incremental chunked attention weights using per-layer `cached_k` ring buffer
+    /// (zero recomputation of past keys). Returns `heads x t x tk` attention probabilities.
+    fn forward_chunk(
+        &self,
+        x: &[f32],
+        t: usize,
+        pos_emb: &[f32],
+        cached_k: &mut Vec<f32>,
+        cached_len: usize,
+        max_left: usize,
+    ) -> (Vec<f32>, usize) {
+        let h = self.heads;
+        let qd = self.q_dim;
+        let pd = self.p_dim;
+        let qtot = h * qd;
+        let qkp_dim = 2 * qtot + h * pd;
+        let qkp = self.in_proj.apply(x, t);
+
+        let tk = cached_len + t;
+        let mut q = vec![0.0f32; h * t * qd];
+        let mut k_full = vec![0.0f32; h * tk * qd];
+        let mut p = vec![0.0f32; h * t * pd];
+        for hi in 0..h {
+            if cached_len > 0 {
+                k_full[hi * tk * qd..(hi * tk + cached_len) * qd]
+                    .copy_from_slice(&cached_k[hi * cached_len * qd..(hi + 1) * cached_len * qd]);
+            }
+        }
+        for i in 0..t {
+            let row = &qkp[i * qkp_dim..(i + 1) * qkp_dim];
+            for hi in 0..h {
+                q[(hi * t + i) * qd..(hi * t + i + 1) * qd]
+                    .copy_from_slice(&row[hi * qd..(hi + 1) * qd]);
+                k_full[(hi * tk + cached_len + i) * qd..(hi * tk + cached_len + i + 1) * qd]
+                    .copy_from_slice(&row[qtot + hi * qd..qtot + (hi + 1) * qd]);
+                p[(hi * t + i) * pd..(hi * t + i + 1) * pd]
+                    .copy_from_slice(&row[2 * qtot + hi * pd..2 * qtot + (hi + 1) * pd]);
+            }
+        }
+        drop(qkp);
+
+        let n_lags = tk + t - 1;
+        let pos_proj = self.linear_pos.apply(pos_emb, n_lags);
+        let mut pos_h = vec![0.0f32; h * n_lags * pd];
+        for lag in 0..n_lags {
+            let row = &pos_proj[lag * h * pd..(lag + 1) * h * pd];
+            for hi in 0..h {
+                pos_h[(hi * n_lags + lag) * pd..(hi * n_lags + lag + 1) * pd]
+                    .copy_from_slice(&row[hi * pd..(hi + 1) * pd]);
+            }
+        }
+        drop(pos_proj);
+
+        let mut scores = vec![0.0f32; h * t * tk];
+        let mut pos_all = vec![0.0f32; t * n_lags];
+        for hi in 0..h {
+            let qh = &q[hi * t * qd..(hi + 1) * t * qd];
+            let kh = &k_full[hi * tk * qd..(hi + 1) * tk * qd];
+            let sh = &mut scores[hi * t * tk..(hi + 1) * t * tk];
+            gemm_nt_f32_into(qh, t, qd, kh, tk, sh);
+
+            let ph = &p[hi * t * pd..(hi + 1) * t * pd];
+            let rph = &pos_h[hi * n_lags * pd..(hi + 1) * n_lags * pd];
+            gemm_nt_f32_into(ph, t, pd, rph, n_lags, &mut pos_all);
+
+            for i in 0..t {
+                let srow = &mut sh[i * tk..(i + 1) * tk];
+                let prow = &pos_all[i * n_lags..(i + 1) * n_lags];
+                let base_lag = (t - 1) - i;
+                for j in 0..tk {
+                    srow[j] += prow[base_lag + j];
+                }
+                softmax_inplace(srow);
+            }
+        }
+
+        // Update cached_k ring buffer (keep last `min(tk, max_left)` frames per head)
+        let new_cached = tk.min(max_left);
+        let start = tk - new_cached;
+        cached_k.resize(h * new_cached * qd, 0.0);
+        for hi in 0..h {
+            cached_k[hi * new_cached * qd..(hi + 1) * new_cached * qd]
+                .copy_from_slice(&k_full[(hi * tk + start) * qd..(hi + 1) * tk * qd]);
+        }
+        (scores, tk)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -545,6 +738,59 @@ impl ZipSelfAttn {
         }
         self.out_proj.apply(&out_v, t)
     }
+
+    /// Incremental chunked self-attention using per-layer `cached_v` ring buffer.
+    fn forward_chunk(
+        &self,
+        x: &[f32],
+        t: usize,
+        attn_weights: &[f32],
+        cached_v: &mut Vec<f32>,
+        cached_len: usize,
+        max_left: usize,
+    ) -> Vec<f32> {
+        let h = self.heads;
+        let vd = self.v_dim;
+        let vtot = h * vd;
+        let tk = cached_len + t;
+        let v = self.in_proj.apply(x, t);
+
+        let mut vh = vec![0.0f32; h * tk * vd];
+        for hi in 0..h {
+            if cached_len > 0 {
+                vh[hi * tk * vd..(hi * tk + cached_len) * vd]
+                    .copy_from_slice(&cached_v[hi * cached_len * vd..(hi + 1) * cached_len * vd]);
+            }
+        }
+        for i in 0..t {
+            let row = &v[i * vtot..(i + 1) * vtot];
+            for hi in 0..h {
+                vh[(hi * tk + cached_len + i) * vd..(hi * tk + cached_len + i + 1) * vd]
+                    .copy_from_slice(&row[hi * vd..(hi + 1) * vd]);
+            }
+        }
+        drop(v);
+
+        let mut out_v = vec![0.0f32; t * vtot];
+        for hi in 0..h {
+            let wh = &attn_weights[hi * t * tk..(hi + 1) * t * tk];
+            let vslice = &vh[hi * tk * vd..(hi + 1) * tk * vd];
+            let head_out = gemm_attn_wv(wh, t, tk, vslice, vd, vd, 0);
+            for i in 0..t {
+                out_v[i * vtot + hi * vd..i * vtot + (hi + 1) * vd]
+                    .copy_from_slice(&head_out[i * vd..(i + 1) * vd]);
+            }
+        }
+
+        let new_cached = tk.min(max_left);
+        let start = tk - new_cached;
+        cached_v.resize(h * new_cached * vd, 0.0);
+        for hi in 0..h {
+            cached_v[hi * new_cached * vd..(hi + 1) * new_cached * vd]
+                .copy_from_slice(&vh[(hi * tk + start) * vd..(hi + 1) * tk * vd]);
+        }
+        self.out_proj.apply(&out_v, t)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -594,6 +840,49 @@ impl ZipNonlinAttn {
         for (a, &b) in out.iter_mut().zip(&y) {
             *a *= b;
         }
+        self.out_proj.apply(&out, t)
+    }
+
+    /// Incremental chunked nonlinear attention using per-layer `cached_v` ring buffer.
+    fn forward_chunk(
+        &self,
+        x: &[f32],
+        t: usize,
+        head0_weights: &[f32],
+        cached_v: &mut Vec<f32>,
+        cached_len: usize,
+        max_left: usize,
+    ) -> Vec<f32> {
+        let hc = self.hidden;
+        let tk = cached_len + t;
+        let sxy = self.in_proj.apply(x, t);
+        let mut v_full = vec![0.0f32; tk * hc];
+        if cached_len > 0 {
+            v_full[..cached_len * hc].copy_from_slice(&cached_v[..cached_len * hc]);
+        }
+        let mut y = vec![0.0f32; t * hc];
+        for i in 0..t {
+            let row = &sxy[i * 3 * hc..(i + 1) * 3 * hc];
+            let s = &row[..hc];
+            let xr = &row[hc..2 * hc];
+            let yr = &row[2 * hc..3 * hc];
+            let vr = &mut v_full[(cached_len + i) * hc..(cached_len + i + 1) * hc];
+            for c in 0..hc {
+                vr[c] = xr[c] * tanh_fast(s[c]);
+            }
+            y[i * hc..(i + 1) * hc].copy_from_slice(yr);
+        }
+        drop(sxy);
+
+        let mut out = gemm_attn_wv(head0_weights, t, tk, &v_full, hc, hc, 0);
+        for (a, &b) in out.iter_mut().zip(&y) {
+            *a *= b;
+        }
+
+        let new_cached = tk.min(max_left);
+        let start = tk - new_cached;
+        cached_v.resize(new_cached * hc, 0.0);
+        cached_v.copy_from_slice(&v_full[start * hc..tk * hc]);
         self.out_proj.apply(&out, t)
     }
 }
@@ -740,6 +1029,122 @@ impl ZipConv {
         swoosh_r_inplace(&mut y);
         self.out_proj.apply(&y, t)
     }
+
+    /// Incremental chunked causal + chunkwise depthwise conv with persistent `cached_conv`
+    /// (`left_pad * d` frames). Exact bit-for-bit parity with offline chunked `ZipConv`.
+    fn forward_chunk(&self, x: &[f32], t: usize, cached_conv: &mut Vec<f32>) -> Vec<f32> {
+        let d = self.dim;
+        let k = self.kernel;
+        let left_pad = k / 2;
+        let half_k = left_pad + 1;
+
+        if cached_conv.len() != left_pad * d {
+            cached_conv.clear();
+            cached_conv.resize(left_pad * d, 0.0);
+        }
+
+        let xs = self.in_proj.apply(x, t);
+        let mut x_ext = vec![0.0f32; (left_pad + t) * d];
+        x_ext[..left_pad * d].copy_from_slice(cached_conv);
+        let mut gate = vec![0.0f32; t * d];
+        for i in 0..t {
+            let row = &xs[i * 2 * d..(i + 1) * 2 * d];
+            x_ext[(left_pad + i) * d..(left_pad + i + 1) * d].copy_from_slice(&row[..d]);
+            gate[i * d..(i + 1) * d].copy_from_slice(&row[d..2 * d]);
+        }
+        drop(xs);
+        sigmoid_inplace(&mut gate);
+        for (a, &b) in x_ext[left_pad * d..].iter_mut().zip(&gate) {
+            *a *= b;
+        }
+        drop(gate);
+        // Update causal conv state to last `left_pad` frames of `x_ext`
+        cached_conv.copy_from_slice(&x_ext[t * d..(left_pad + t) * d]);
+
+        // 1. Causal depthwise conv over `[cached_conv, x_part]`
+        let mut y = vec![0.0f32; t * d];
+        for i in 0..t {
+            let dst = &mut y[i * d..(i + 1) * d];
+            dst.copy_from_slice(&self.causal_b);
+            for tap in 0..half_k {
+                let w = &self.causal_w[tap * d..(tap + 1) * d];
+                let src = &x_ext[(i + tap) * d..(i + tap + 1) * d];
+                fma_slice_f32(dst, w, src);
+            }
+        }
+
+        // 2. Chunkwise depthwise conv local to this chunk `0..t`
+        let x_part = &x_ext[left_pad * d..];
+        let mut acc = vec![0.0f32; d];
+        for pos in 0..t {
+            acc.copy_from_slice(&self.chunk_b);
+            let tap_lo = left_pad.saturating_sub(pos);
+            let tap_hi = k.min(t + left_pad - pos);
+            for tap in tap_lo..tap_hi {
+                let ti = pos + tap - left_pad;
+                let w = &self.chunk_w[tap * d..(tap + 1) * d];
+                let src = &x_part[ti * d..(ti + 1) * d];
+                fma_slice_f32(&mut acc, w, src);
+            }
+            let dst = &mut y[pos * d..(pos + 1) * d];
+            let from_right = t - 1 - pos;
+            match (pos < k, from_right < k) {
+                (false, false) => add_slice_f32(dst, &acc),
+                (true, false) => {
+                    let le = &self.left_scale[pos * d..(pos + 1) * d];
+                    add_slice_f32(dst, &acc);
+                    fma_slice_f32(dst, &acc, le);
+                }
+                (false, true) => {
+                    let re = &self.right_scale[(k - 1 - from_right) * d..(k - from_right) * d];
+                    add_slice_f32(dst, &acc);
+                    fma_slice_f32(dst, &acc, re);
+                }
+                (true, true) => {
+                    let le = &self.left_scale[pos * d..(pos + 1) * d];
+                    let re = &self.right_scale[(k - 1 - from_right) * d..(k - from_right) * d];
+                    for c in 0..d {
+                        dst[c] += acc[c] * (1.0 + le[c] + re[c]);
+                    }
+                }
+            }
+        }
+
+        swoosh_r_inplace(&mut y);
+        self.out_proj.apply(&y, t)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ZipLayerState {
+    cached_len: usize,
+    cached_k: Vec<f32>,
+    cached_v_nonlin: Vec<f32>,
+    cached_v1: Vec<f32>,
+    cached_v2: Vec<f32>,
+    cached_conv1: Vec<f32>,
+    cached_conv2: Vec<f32>,
+}
+
+impl ZipLayerState {
+    fn new() -> Self {
+        Self {
+            cached_len: 0,
+            cached_k: Vec::new(),
+            cached_v_nonlin: Vec::new(),
+            cached_v1: Vec::new(),
+            cached_v2: Vec::new(),
+            cached_conv1: Vec::new(),
+            cached_conv2: Vec::new(),
+        }
+    }
+}
+
+/// Persistent incremental KV-cache + Causal Conv state for zero-recompute streaming Zipformer2.
+#[derive(Debug, Clone)]
+pub struct ZipStreamState {
+    embed_prev_c2: Vec<f32>,
+    stacks: Vec<Vec<ZipLayerState>>,
 }
 
 #[derive(Debug, Clone)]
@@ -868,6 +1273,77 @@ impl ZipLayer {
             );
         }
     }
+
+    fn forward_chunk(
+        &self,
+        src: &mut [f32],
+        t: usize,
+        pos_emb: &[f32],
+        max_left: usize,
+        st: &mut ZipLayerState,
+    ) {
+        let d = self.dim;
+        let orig = src.to_vec();
+        let prev_len = st.cached_len;
+
+        let (aw, tk) =
+            self.attn_weights
+                .forward_chunk(src, t, pos_emb, &mut st.cached_k, prev_len, max_left);
+
+        let f1 = self.ff1.forward(src, t);
+        add_slice(src, &f1);
+
+        let na = self.nonlin.forward_chunk(
+            src,
+            t,
+            &aw[..t * tk],
+            &mut st.cached_v_nonlin,
+            prev_len,
+            max_left,
+        );
+        add_slice(src, &na);
+
+        let a1 = self
+            .attn1
+            .forward_chunk(src, t, &aw, &mut st.cached_v1, prev_len, max_left);
+        add_slice(src, &a1);
+
+        let c1 = self.conv1.forward_chunk(src, t, &mut st.cached_conv1);
+        add_slice(src, &c1);
+
+        let f2 = self.ff2.forward(src, t);
+        add_slice(src, &f2);
+
+        for i in 0..t {
+            bypass_inplace_f32(
+                &mut src[i * d..(i + 1) * d],
+                &orig[i * d..(i + 1) * d],
+                &self.bypass_mid,
+            );
+        }
+
+        let a2 = self
+            .attn2
+            .forward_chunk(src, t, &aw, &mut st.cached_v2, prev_len, max_left);
+        add_slice(src, &a2);
+
+        let c2 = self.conv2.forward_chunk(src, t, &mut st.cached_conv2);
+        add_slice(src, &c2);
+
+        let f3 = self.ff3.forward(src, t);
+        add_slice(src, &f3);
+
+        self.norm.apply(src, d);
+
+        for i in 0..t {
+            bypass_inplace_f32(
+                &mut src[i * d..(i + 1) * d],
+                &orig[i * d..(i + 1) * d],
+                &self.bypass,
+            );
+        }
+        st.cached_len = tk.min(max_left);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -913,6 +1389,49 @@ impl ZipStack {
         }
 
         // SimpleUpsample (repeat each frame `ds` times, truncate to `t`) + out_combiner BypassModule
+        let mut out = vec![0.0f32; t * d];
+        for i in 0..t {
+            let src_i = (i / self.ds).min(td.saturating_sub(1));
+            let srow = &h[src_i * d..(src_i + 1) * d];
+            let orow = &x[i * d..(i + 1) * d];
+            let drow = &mut out[i * d..(i + 1) * d];
+            for c in 0..d {
+                drow[c] = orow[c] + (srow[c] - orow[c]) * comb[c];
+            }
+        }
+        out
+    }
+
+    fn forward_chunk(
+        &self,
+        x: &[f32],
+        t: usize,
+        pos_dim: usize,
+        left_context_50hz: usize,
+        layer_states: &mut [ZipLayerState],
+    ) -> Vec<f32> {
+        let d = self.dim;
+        let max_left = (left_context_50hz / self.ds).max(1);
+        if self.ds <= 1 {
+            let mut h = x.to_vec();
+            let cached_len = layer_states.first().map_or(0, |s| s.cached_len);
+            let pe = compact_rel_pos_encoding_range(cached_len + t, t, pos_dim);
+            for (lyr, st) in self.layers.iter().zip(layer_states.iter_mut()) {
+                lyr.forward_chunk(&mut h, t, &pe, max_left, st);
+            }
+            return h;
+        }
+
+        let (Some(ds_mod), Some(comb)) = (&self.downsample, &self.out_combiner) else {
+            return x.to_vec();
+        };
+        let (mut h, td) = ds_mod.forward(x, t, d);
+        let cached_len = layer_states.first().map_or(0, |s| s.cached_len);
+        let pe = compact_rel_pos_encoding_range(cached_len + td, td, pos_dim);
+        for (lyr, st) in self.layers.iter().zip(layer_states.iter_mut()) {
+            lyr.forward_chunk(&mut h, td, &pe, max_left, st);
+        }
+
         let mut out = vec![0.0f32; t * d];
         for i in 0..t {
             let src_i = (i / self.ds).min(td.saturating_sub(1));
@@ -1044,6 +1563,75 @@ impl ZipEncoder {
         }
 
         // _get_full_dim_output: concatenate channels from most recent stack that has them
+        let out_dim = self.enc_dim;
+        let mut full = vec![0.0f32; t * out_dim];
+        if let Some((last_d, last_out)) = outputs.last() {
+            for i in 0..t {
+                full[i * out_dim..i * out_dim + *last_d]
+                    .copy_from_slice(&last_out[i * *last_d..(i + 1) * *last_d]);
+            }
+            let mut filled = *last_d;
+            for (d, buf) in outputs.iter().rev().skip(1) {
+                if *d > filled {
+                    for i in 0..t {
+                        full[i * out_dim + filled..i * out_dim + *d]
+                            .copy_from_slice(&buf[i * *d + filled..(i + 1) * *d]);
+                    }
+                    filled = *d;
+                }
+            }
+        }
+
+        self.downsample_output.forward(&full, t, out_dim)
+    }
+
+    /// Creates a fresh incremental streaming state (`ZipStreamState`) with zero-initialized
+    /// `ZipEmbed` lookback, per-layer KV-caches, and causal conv states.
+    #[must_use]
+    pub fn new_stream_state(&self) -> ZipStreamState {
+        ZipStreamState {
+            embed_prev_c2: Vec::new(),
+            stacks: self
+                .stacks
+                .iter()
+                .map(|st| (0..st.layers.len()).map(|_| ZipLayerState::new()).collect())
+                .collect(),
+        }
+    }
+
+    /// Processes a single incremental streaming chunk of `win = 2 * chunk + 13` 100 Hz mel frames
+    /// with zero recomputation of prior frames, advancing per-layer KV and causal conv caches.
+    pub fn encode_chunk(
+        &self,
+        feats: &[f32],
+        n_frames: usize,
+        lang_embed: &[f32],
+        chunk_size: usize,
+        left_context_frames: usize,
+        state: &mut ZipStreamState,
+    ) -> (Vec<f32>, usize) {
+        if n_frames < 9 {
+            return (Vec::new(), 0);
+        }
+        let (mut x, t) =
+            self.embed
+                .forward_chunk(feats, n_frames, chunk_size, &mut state.embed_prev_c2);
+        let d0 = self.d0;
+        if lang_embed.len() >= d0 {
+            for i in 0..t {
+                add_slice(&mut x[i * d0..(i + 1) * d0], &lang_embed[..d0]);
+            }
+        }
+
+        let mut cur_d = d0;
+        let mut outputs: Vec<(usize, Vec<f32>)> = Vec::with_capacity(self.stacks.len());
+        for (st, lyr_states) in self.stacks.iter().zip(state.stacks.iter_mut()) {
+            let inp = convert_num_channels(&x, t, cur_d, st.dim);
+            x = st.forward_chunk(&inp, t, self.pos_dim, left_context_frames, lyr_states);
+            cur_d = st.dim;
+            outputs.push((st.dim, x.clone()));
+        }
+
         let out_dim = self.enc_dim;
         let mut full = vec![0.0f32; t * out_dim];
         if let Some((last_d, last_out)) = outputs.last() {

@@ -1,4 +1,4 @@
-//! Pure-Rust GPU Zapformer v10 + TDT + CTC + 4D-VQ QAT ASR trainer powered by `tensa 0.18.0`.
+//! Pure-Rust GPU Zapformer v10 + TDT + CTC + 4D-VQ QAT ASR trainer powered by `tensa 0.20.0`.
 //!
 //! Shares exact feature extraction (`Fbank`), archive serialization (`TzfWriter`), and clean-room
 //! inference verification (`SonaAsrEngine`) directly with `sona-asr-core` for zero train-serve
@@ -24,6 +24,8 @@ pub use model::{
     kmeans_4d,
 };
 pub use train::{
-    AsrBatch, AsrSample, AsrVocab, SmokeTestReport, TrainReport, load_asr_checkpoint,
-    load_manifest_jsonl, lr_scale, run_smoke_test, save_asr_checkpoint, train_zapformer,
+    AsrBatch, AsrSample, AsrVocab, FbankMmapDataset, SmokeTestReport, TeacherEncCache, TrainReport,
+    apply_real_mic_augment, build_pruned_tdt_offsets, f16_to_f32, load_asr_checkpoint,
+    load_fbank_mmap_dataset, load_manifest_jsonl, lr_scale, run_smoke_test, save_asr_checkpoint,
+    train_zapformer, train_zapformer_mmap,
 };

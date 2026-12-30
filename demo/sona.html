@@ -427,22 +427,36 @@
       btn.textContent = "停止录音并识别";
       $("output").textContent = `正在录音 (${recSampleRate} Hz → 16 kHz sinc 重采样)… 说完后点击“停止录音并识别”。`;
 
-      // Non-blocking live interim preview inside Web Worker every ~900 ms
+      // Incremental KV-cache live streaming inside Web Worker (zero recomputation of past frames!)
+      let sentSamples = 0;
+      if ($("chk-live").checked) {
+        await callWorker({ type: "streamReset", langIdx: 0 });
+      }
       liveTimer = setInterval(async () => {
         if (!$("chk-live").checked || liveBusy || !mediaStream || myEpoch !== recEpoch) return;
         const merged = mergeRecChunks();
-        if (merged.length < recSampleRate * 0.7) return;
+        if (merged.length - sentSamples < Math.floor(recSampleRate * 0.32)) return;
+        const delta = merged.subarray(sentSamples);
+        sentSamples = merged.length;
         liveBusy = true;
         try {
-          const pcm16k = await resampleTo16k(merged, recSampleRate);
+          const pcm16k = await resampleTo16k(delta, recSampleRate);
           if (mediaStream && myEpoch === recEpoch) {
-            await runTranscribe(pcm16k, "", { preview: true, epoch: myEpoch });
+            const copy = new Float32Array(pcm16k);
+            const { result: res, ms } = await callWorker(
+              { type: "streamAccept", pcmBuffer: copy.buffer },
+              [copy.buffer],
+            );
+            if (mediaStream && myEpoch === recEpoch && res.text) {
+              $("output").textContent = `🎙️ [KV-Cache 实时流式] ${res.text}`;
+              $("st-ms").textContent = `${ms.toFixed(1)} ms/chunk`;
+            }
           }
         } catch (_) {
         } finally {
           liveBusy = false;
         }
-      }, 900);
+      }, 360);
     }
 
     $("btn-load-default").addEventListener("click", loadDefaultModel);
@@ -483,8 +497,10 @@
 
     (async () => {
       worker = createWorker();
-      const { simd } = await callWorker({ type: "init" });
-      $("badge-simd").textContent = `WASM SIMD128: ${simd ? "ON" : "OFF"}`;
+      const { simd, relaxedSimd } = await callWorker({ type: "init" });
+      $("badge-simd").textContent = relaxedSimd
+        ? "WASM SIMD128 + Relaxed FMA"
+        : `WASM SIMD128: ${simd ? "ON" : "OFF"}`;
       if (simd) $("badge-simd").classList.add("ok");
       $("badge-worker").textContent = "Web Worker: ON";
       $("badge-worker").classList.add("ok");

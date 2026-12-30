@@ -6,7 +6,11 @@ let engine = null;
 
 async function ensureWasm() {
   if (wasmReady) return;
-  await initWasm({ module_or_path: "./vendor/sona_asr_core_bg.wasm" });
+  try {
+    await initWasm({ module_or_path: "./vendor/sona_asr_core_relaxed_bg.wasm" });
+  } catch (_) {
+    await initWasm({ module_or_path: "./vendor/sona_asr_core_bg.wasm" });
+  }
   wasmReady = true;
 }
 
@@ -30,6 +34,9 @@ self.onmessage = async (ev) => {
         id,
         ok: true,
         simd: WasmSonaAsrEngine.isSimdEnabled(),
+        relaxedSimd: WasmSonaAsrEngine.isRelaxedSimdEnabled
+          ? WasmSonaAsrEngine.isRelaxedSimdEnabled()
+          : false,
         sampleRate: WasmSonaAsrEngine.sampleRate(),
       });
       return;
@@ -64,6 +71,32 @@ self.onmessage = async (ev) => {
         : engine.transcribeJson(pcm, langIdx, beam);
       const ms = performance.now() - t0;
       const result = JSON.parse(json);
+      self.postMessage({ id, ok: true, result, ms });
+      return;
+    }
+
+    if (type === "streamReset") {
+      if (!engine) throw new Error("ASR engine not loaded");
+      engine.streamReset(msg.langIdx ?? 0);
+      self.postMessage({ id, ok: true });
+      return;
+    }
+
+    if (type === "streamAccept") {
+      if (!engine) throw new Error("ASR engine not loaded");
+      const pcm = new Float32Array(msg.pcmBuffer);
+      const t0 = performance.now();
+      const result = JSON.parse(engine.streamAcceptJson(pcm));
+      const ms = performance.now() - t0;
+      self.postMessage({ id, ok: true, result, ms });
+      return;
+    }
+
+    if (type === "streamFinish") {
+      if (!engine) throw new Error("ASR engine not loaded");
+      const t0 = performance.now();
+      const result = JSON.parse(engine.streamFinishJson());
+      const ms = performance.now() - t0;
       self.postMessage({ id, ok: true, result, ms });
       return;
     }

@@ -417,6 +417,24 @@ pub struct ZapformerTrainConfig {
     /// Optional `.safetensors` checkpoint path to warm-start weights.
     #[serde(default)]
     pub init_weights: Option<PathBuf>,
+    /// Pruned TDT joiner symbol window width (`0` = full unpruned lattice, default `16`).
+    #[serde(default = "default_prune_range")]
+    pub prune_range: usize,
+    /// Enable BF16 Tensor Core autocast (`tensa_core::amp::AutocastPolicy::Bf16`).
+    #[serde(default)]
+    pub bf16: bool,
+    /// Enable paired real-mic acoustic augmentation (reverb, colored noise, gain, EQ, SpecAugment).
+    #[serde(default)]
+    pub real_mic_aug: bool,
+    /// Offline Official-Teacher encoder KD loss weight (MSE + Cosine) when `--teacher-enc-cache` is provided.
+    #[serde(default = "default_enc_kd_weight")]
+    pub enc_kd_weight: f32,
+    /// Optional Stage-2 QAT steps run automatically after Stage-1 training (`0` = single-stage).
+    #[serde(default)]
+    pub qat_steps: usize,
+    /// Optional direct `TZF7`/`TZF8` export path written after training finishes.
+    #[serde(default)]
+    pub export_tzf: Option<PathBuf>,
 }
 
 impl ZapformerTrainConfig {
@@ -550,6 +568,12 @@ impl ZapformerTrainConfig {
             seed: 42,
             out_dir: PathBuf::from("runs/tiny_smoke"),
             init_weights: None,
+            prune_range: 16,
+            bf16: false,
+            real_mic_aug: false,
+            enc_kd_weight: 1.0,
+            qat_steps: 0,
+            export_tzf: None,
         }
     }
 
@@ -633,6 +657,12 @@ impl ZapformerTrainConfig {
             seed: 42,
             out_dir: PathBuf::from("runs/zapformer_nano_8m"),
             init_weights: None,
+            prune_range: 16,
+            bf16: false,
+            real_mic_aug: false,
+            enc_kd_weight: 1.0,
+            qat_steps: 0,
+            export_tzf: None,
         }
     }
 
@@ -715,6 +745,12 @@ impl ZapformerTrainConfig {
             seed: 42,
             out_dir: PathBuf::from("runs/zapformer_micro_vq_4m"),
             init_weights: None,
+            prune_range: 16,
+            bf16: false,
+            real_mic_aug: false,
+            enc_kd_weight: 1.0,
+            qat_steps: 0,
+            export_tzf: None,
         }
     }
 
@@ -797,6 +833,101 @@ impl ZapformerTrainConfig {
             seed: 42,
             out_dir: PathBuf::from("runs/zapformer_micro_rvq_4m"),
             init_weights: None,
+            prune_range: 16,
+            bf16: false,
+            real_mic_aug: false,
+            enc_kd_weight: 1.0,
+            qat_steps: 0,
+            export_tzf: None,
+        }
+    }
+
+    /// Official 5,416-vocab bilingual `Sona-Micro-4M` preset (`~9.8M` params, tied head,
+    /// `~4.0 MiB` `TZF8` 3-bit 4D-RVQ) aligned 1:1 with `distill_from_tinyasr.py --student micro4m`.
+    #[must_use]
+    pub fn preset_micro_4m_bilingual() -> Self {
+        Self {
+            name: "sona_micro_4m".to_owned(),
+            format: "TZF8".to_owned(),
+            description: "Bilingual zh-Hans + en Sona-Micro-4M (9.8M params, 5416 Official TinyASR vocab, ~4.0 MiB TZF8 3-bit 4D-RVQ + Weight Tying)"
+                .to_owned(),
+            model: ZapformerModelConfig {
+                input_dim: 80,
+                embed_channels: [16, 32, 64],
+                encoder_dim: vec![128, 160, 224, 160],
+                num_encoder_layers: vec![2, 2, 6, 2],
+                downsampling_factor: vec![1, 2, 4, 2],
+                output_downsampling_factor: 2,
+                num_heads: vec![4, 4, 4, 4],
+                query_head_dim: vec![32, 32, 32, 32],
+                value_head_dim: vec![32, 32, 32, 32],
+                pos_head_dim: vec![4, 4, 4, 4],
+                feedforward_multiple: vec![4, 4, 3, 4],
+                cnn_module_kernel: vec![31, 31, 0, 31],
+                num_freqs: 64,
+                causal: true,
+                chunk_size: vec![16, 32, 64, -1],
+                left_context_frames: vec![64, 128, 256, -1],
+                export_chunk: 16,
+                export_left_context: 128,
+                vocab_size: 5416,
+                shared_tokens: 0,
+                decoder_dim: 192,
+                joiner_dim: 192,
+                context_size: 6,
+                dec_conv2_k: 4,
+                num_durations: 5,
+                tdt_durations: vec![0, 1, 2, 3, 4],
+                tied_output_embed: true,
+                n_langs: 1,
+                lang_code: "zh-Hans".to_owned(),
+                lang_units: "char".to_owned(),
+                first_block_all: 1,
+                use_ctc: true,
+            },
+            quantization: QuantizationRecipeConfig {
+                scheme: "rvq3b_int4head".to_owned(),
+                vq_scheme: "micro_rvq3b".to_owned(),
+                vq_k1: 256,
+                vq_k2: 16,
+                vq_group: 0,
+                encoder_bits: 3,
+                encoder_group: 0,
+                proj_bits: 8,
+                proj_group: 64,
+                head_bits: 4,
+                head_group: 64,
+                target_tzf_gz_mib: 4.0,
+            },
+            training: TrainingRecipeConfig {
+                stage1_steps: 30_000,
+                stage2_kd_steps: 0,
+                stage3_qat_steps: 10_000,
+                batch_size: 32,
+                grad_accum: 1,
+                base_lr: 1.8e-3,
+                qat_lr: 3e-4,
+                weight_decay: 0.01,
+                warmup_steps: 1200,
+                grad_clip: 2.0,
+                ctc_weight: 0.3,
+                tdt_fastemit_lambda: 0.001,
+                tdt_sigma: 0.0,
+            },
+            qat_mode: QatMode::Rvq4d3Bit,
+            steps: 30_000,
+            min_lr_ratio: 0.05,
+            log_every: 20,
+            save_every: 5000,
+            seed: 42,
+            out_dir: PathBuf::from("runs/sona_micro_4m"),
+            init_weights: None,
+            prune_range: 16,
+            bf16: true,
+            real_mic_aug: true,
+            enc_kd_weight: 1.0,
+            qat_steps: 10_000,
+            export_tzf: None,
         }
     }
 }
@@ -918,6 +1049,12 @@ fn default_seed() -> u64 {
 fn default_out_dir() -> PathBuf {
     PathBuf::from("runs/zapformer")
 }
+fn default_prune_range() -> usize {
+    16
+}
+fn default_enc_kd_weight() -> f32 {
+    1.0
+}
 
 #[cfg(test)]
 mod tests {
@@ -955,6 +1092,9 @@ mod tests {
             .model
             .validate()?;
         ZapformerTrainConfig::preset_micro_rvq_4m()
+            .model
+            .validate()?;
+        ZapformerTrainConfig::preset_micro_4m_bilingual()
             .model
             .validate()?;
         Ok(())
