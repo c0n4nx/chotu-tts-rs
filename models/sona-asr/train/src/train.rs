@@ -27,15 +27,17 @@ use safetensors::{Dtype as StDtype, SafeTensors, tensor::TensorView};
 use serde::Deserialize;
 use sona_asr_core::{FBANK_BINS, Fbank, SAMPLE_RATE};
 use tensa_audio_train::{
-    AudioTrainError, CtcLossConfig, FusedCtcLossFn, FusedTdtLossFn, Result, SeqLossReduction,
-    TdtLossConfig,
+    AudioTrainError, CtcLossConfig, FusedCtcLossFn, FusedLinearTdtLossFn, RealMicAugConfig, Result,
+    SeqLossReduction, TdtLossConfig, real_mic_augment_fbank,
 };
 use tensa_autograd::Variable;
 use tensa_core::amp::{AutocastGuard, AutocastPolicy, bump_autocast_epoch};
 use tensa_cpu::CpuContext;
 use tensa_nn::{Linear, Module, Parameter};
-use tensa_ops::{SharedQatOps, SharedSeqLossOps, TrainBackend};
-use tensa_optim::{AdamW, Optimizer, ParamGroup, clip_grad_norm};
+use tensa_ops::{
+    SharedOptimFusedOps, SharedQatOps, SharedSeqBlockOps, SharedSeqLossOps, TrainBackend,
+};
+use tensa_optim::{AdamW, Ema, Optimizer, ParamGroup, compute_grad_clip_guard};
 use tensa_tensor::{Device, PrimBackend, Tensor};
 use tracing::info;
 
@@ -1030,7 +1032,7 @@ pub struct TrainReport {
     pub preempted: bool,
 }
 
-fn should_preempt() -> bool {
+pub(crate) fn should_preempt() -> bool {
     std::env::var("COLT_PREEMPT_FILE")
         .ok()
         .is_some_and(|p| !p.is_empty() && Path::new(&p).exists())
@@ -1038,7 +1040,7 @@ fn should_preempt() -> bool {
 
 /// Computes masked MSE + Cosine Encoder KD loss between student `enc_out` (`[B, T_out, D_s]`)
 /// and precomputed clean Official Teacher `t_enc` (`[B, T_out, D_t]`).
-fn compute_enc_kd_loss<B: PrimBackend>(
+pub(crate) fn compute_enc_kd_loss<B: PrimBackend>(
     s_enc: &Variable<B>,
     t_enc: &Variable<B>,
     mask_t: &Variable<B>,
@@ -1086,33 +1088,48 @@ struct EncKdStep<'a, B: PrimBackend> {
     weight: f32,
 }
 
-/// Runs a single Zapformer v10 + Pruned/Full TDT + CTC + optional Offline EncKD step with cached
-/// GPU ops and optional BF16 Tensor Core autocast.
+struct StepOps<'a, B: PrimBackend + TrainBackend> {
+    seq_ops: &'a Arc<SharedSeqLossOps<B>>,
+    sb_ops: &'a Arc<SharedSeqBlockOps<B>>,
+    optim_ops: &'a SharedOptimFusedOps<B>,
+    qat_ops: Option<&'a Arc<SharedQatOps<B>>>,
+}
+
+/// Runs a single Zapformer v10 + logit-free `FusedLinearTdtLossFn` + `FusedCtcLossFn` + optional
+/// Offline EncKD step with cached `tensa 0.20.1` fused ops, zero-sync GPU real-mic augmentation,
+/// zero-sync device gradient clip guard, and optional BF16 Tensor Core autocast.
+///
+/// When `read_losses` is `false`, performs **zero** GPU-to-CPU host synchronizations for the
+/// entire step (returns `None`).
 fn run_training_step<B: PrimBackend + TrainBackend>(
     dev: &Device<B>,
     model: &ZapformerModel<B>,
     batch: &AsrBatch,
-    seq_ops: &Arc<SharedSeqLossOps<B>>,
-    qat_ops: Option<&Arc<SharedQatOps<B>>>,
+    ops: &StepOps<'_, B>,
     tdt_cfg: TdtLossConfig,
     ctc_cfg: CtcLossConfig,
     ctc_weight: f32,
     prune_range: usize,
     bf16: bool,
+    aug_seed: Option<u64>,
     enc_kd: Option<EncKdStep<'_, B>>,
     chunk_size: usize,
     left_frames: usize,
     opt: &mut AdamW<B>,
     params: &[Parameter<B>],
     grad_clip: f32,
-) -> Result<(f32, f32, f32, f32)> {
+    read_losses: bool,
+) -> Result<Option<(f32, f32, f32, f32)>> {
     opt.zero_grad();
 
-    let feats_t = Tensor::from_slice_f32(
+    let mut feats_t = Tensor::from_slice_f32(
         dev,
         &batch.feats,
         [batch.batch_size, batch.max_t_in, FBANK_BINS],
     )?;
+    if let Some(seed) = aug_seed {
+        feats_t = real_mic_augment_fbank(&feats_t, &RealMicAugConfig::default(), seed)?;
+    }
     let feats_v = Variable::constant(feats_t);
     let padded_u = batch.max_u + model.cfg.context_size;
     let padded_targets_t =
@@ -1139,32 +1156,38 @@ fn run_training_step<B: PrimBackend + TrainBackend>(
 
     let (total_loss_var, tdt_loss_var, ctc_loss_var, enc_kd_var) = {
         let _amp_guard = bf16.then(|| AutocastGuard::enter(AutocastPolicy::Bf16));
-        let fwd = model.forward_pruned(
+        let fwd = model.forward_joint_pruned(
             &feats_v,
             &padded_targets_t,
             0,
             chunk_size,
             left_frames,
-            qat_ops,
+            ops.sb_ops,
+            ops.qat_ops,
             dp_idx_t.as_ref().map(|t| (t, s_eff)),
         )?;
 
-        let tdt_loss_var = FusedTdtLossFn::apply(
-            Arc::clone(seq_ops),
-            &fwd.token_logits,
+        // Stream 4 utterances at a time through Linear + GPU TDT loss (zero full [B,T,S,V] logits)
+        let tdt_chunk = batch.batch_size.clamp(1, 4);
+        let tdt_loss_var = FusedLinearTdtLossFn::apply(
+            Arc::clone(ops.seq_ops),
+            &fwd.joint,
+            &fwd.out_weight,
+            Some(&fwd.out_bias),
             fwd.dur_logits.as_ref(),
             &targets_t,
             &enc_lens_t,
             &tgt_lens_t,
             offsets_t.as_ref(),
             tdt_cfg,
+            tdt_chunk,
         )?;
 
         let (mut total, ctc_loss_var) = if ctc_weight > 0.0
             && let Some(ref ctc_logits) = fwd.ctc_logits
         {
             let cl = FusedCtcLossFn::apply(
-                Arc::clone(seq_ops),
+                Arc::clone(ops.seq_ops),
                 ctc_logits,
                 &targets_t,
                 &enc_lens_t,
@@ -1199,14 +1222,18 @@ fn run_training_step<B: PrimBackend + TrainBackend>(
         (total, tdt_loss_var, ctc_loss_var, enc_kd_var)
     };
 
-    if grad_clip > 0.0 {
-        let _ = clip_grad_norm(params, grad_clip)
-            .map_err(|e| AudioTrainError::InvalidArg(format!("clip_grad_norm: {e}")))?;
-    }
-    opt.step()
-        .map_err(|e| AudioTrainError::InvalidArg(format!("AdamW step: {e}")))?;
+    // Zero-sync device-side gradient clipping & non-finite guard
+    let max_norm = if grad_clip > 0.0 { grad_clip } else { f32::MAX };
+    let ctrl = compute_grad_clip_guard(ops.optim_ops, params, max_norm, 1.0)
+        .map_err(|e| AudioTrainError::InvalidArg(format!("compute_grad_clip_guard: {e}")))?;
+    opt.step_with_guard(&ctrl)
+        .map_err(|e| AudioTrainError::InvalidArg(format!("AdamW step_with_guard: {e}")))?;
     if bf16 {
         bump_autocast_epoch();
+    }
+
+    if !read_losses {
+        return Ok(None);
     }
 
     let total_val = total_loss_var.data().to_vec_f32()?[0];
@@ -1224,7 +1251,7 @@ fn run_training_step<B: PrimBackend + TrainBackend>(
             "non-finite training loss: total={total_val}, tdt={tdt_val}, ctc={ctc_val}, enc_kd={kd_val}"
         )));
     }
-    Ok((total_val, tdt_val, ctc_val, kd_val))
+    Ok(Some((total_val, tdt_val, ctc_val, kd_val)))
 }
 
 enum TrainSource<'a> {
@@ -1250,12 +1277,7 @@ impl TrainSource<'_> {
         }
     }
 
-    fn sample_batch(
-        &self,
-        batch_size: usize,
-        real_mic_aug: bool,
-        rng: &mut StdRng,
-    ) -> Result<Vec<AsrSample>> {
+    fn sample_batch(&self, batch_size: usize, rng: &mut StdRng) -> Result<Vec<AsrSample>> {
         let sorted = self.sorted_indices();
         let n = sorted.len();
         let bucket_window = (batch_size * 16).min(n).max(batch_size.min(n));
@@ -1269,14 +1291,10 @@ impl TrainSource<'_> {
         let mut out = Vec::with_capacity(batch_size);
         for _ in 0..batch_size {
             let pick = sorted[rng.random_range(lo..hi)];
-            let mut s = match self {
+            let s = match self {
                 Self::InMemory { samples, .. } => samples[pick].clone(),
                 Self::Mmap(ds) => ds.read_sample(pick)?,
             };
-            if real_mic_aug {
-                let is_speech = !s.targets.is_empty();
-                apply_real_mic_augment(&mut s.feats, s.num_frames, is_speech, rng);
-            }
             out.push(s);
         }
         Ok(out)
@@ -1290,8 +1308,7 @@ fn run_stage_loop<B: PrimBackend + TrainBackend>(
     cfg: &ZapformerTrainConfig,
     source: &TrainSource<'_>,
     teacher_cache: Option<&TeacherEncCache>,
-    seq_ops: &Arc<SharedSeqLossOps<B>>,
-    qat_ops: Option<&Arc<SharedQatOps<B>>>,
+    ops: &StepOps<'_, B>,
     tdt_cfg: TdtLossConfig,
     ctc_cfg: CtcLossConfig,
     total_steps: usize,
@@ -1308,7 +1325,8 @@ fn run_stage_loop<B: PrimBackend + TrainBackend>(
         _ => None,
     };
 
-    let mut params = model.trainable_parameters();
+    let model_params = model.trainable_parameters();
+    let mut params = model_params.clone();
     if let Some(ref adapter) = enc_adapter {
         let mut amap = BTreeMap::new();
         adapter.named_parameters("enc_adapter", &mut amap);
@@ -1320,6 +1338,15 @@ fn run_stage_loop<B: PrimBackend + TrainBackend>(
         base_lr,
         cfg.training.weight_decay,
     )]);
+    // GPU-resident EMA for real training runs (skipped on tiny unit/smoke runs < 100 steps)
+    let mut ema = if total_steps >= 100 {
+        Some(
+            Ema::new(&model_params, 0.999)
+                .map_err(|e| AudioTrainError::InvalidArg(format!("ema init: {e}")))?,
+        )
+    } else {
+        None
+    };
 
     let batch_size = cfg.training.batch_size.max(1);
     let log_every = cfg.log_every.max(1);
@@ -1368,7 +1395,7 @@ fn run_stage_loop<B: PrimBackend + TrainBackend>(
         let lr = base_lr * lr_scale(step, total_steps, warmup, cfg.min_lr_ratio);
         opt.set_lr(lr);
 
-        let owned_batch = source.sample_batch(batch_size, cfg.real_mic_aug, &mut rng)?;
+        let owned_batch = source.sample_batch(batch_size, &mut rng)?;
         let picked: Vec<&AsrSample> = owned_batch.iter().collect();
         let batch = collate_batch(
             &picked,
@@ -1430,28 +1457,38 @@ fn run_stage_loop<B: PrimBackend + TrainBackend>(
             _ => None,
         };
 
+        let step_1 = step + 1;
+        let is_log_step = step == 0 || step_1 % log_every == 0 || step_1 == total_steps;
+        let aug_seed = cfg.real_mic_aug.then(|| rng.random::<u64>());
         let step_res = run_training_step(
             dev,
             model,
             &batch,
-            seq_ops,
-            qat_ops,
+            ops,
             tdt_cfg,
             ctc_cfg,
             cfg.training.ctc_weight,
             cfg.prune_range,
             cfg.bf16,
+            aug_seed,
             enc_kd_arg,
             chunk_size,
             left_frames,
             &mut opt,
             &params,
             cfg.training.grad_clip,
+            is_log_step,
         );
-        let (loss, tdt_l, ctc_l, kd_l) = match step_res {
-            Ok(v) => {
+        match step_res {
+            Ok(Some((loss, tdt_l, ctc_l, kd_l))) => {
                 consecutive_nonfinite = 0;
-                v
+                last_loss = loss;
+                last_tdt = tdt_l;
+                last_ctc = ctc_l;
+                last_kd = kd_l;
+            }
+            Ok(None) => {
+                consecutive_nonfinite = 0;
             }
             Err(err) => {
                 consecutive_nonfinite += 1;
@@ -1459,21 +1496,20 @@ fn run_stage_loop<B: PrimBackend + TrainBackend>(
                     return Err(err);
                 }
                 tracing::warn!(
-                    step = step + 1,
+                    step = step_1,
                     consec = consecutive_nonfinite,
                     error = %err,
                     "skipping unstable training step"
                 );
                 continue;
             }
-        };
-        last_loss = loss;
-        last_tdt = tdt_l;
-        last_ctc = ctc_l;
-        last_kd = kd_l;
+        }
+        if let Some(ref mut e) = ema {
+            e.update(&model_params)
+                .map_err(|err| AudioTrainError::InvalidArg(format!("ema update: {err}")))?;
+        }
 
-        let step_1 = step + 1;
-        if step == 0 || step_1 % log_every == 0 || step_1 == total_steps {
+        if is_log_step {
             let elapsed = started.elapsed().as_secs_f64().max(1e-6);
             let steps_per_sec = (step_1 as f64) / elapsed;
             let eta_secs = ((total_steps - step_1) as f64) / steps_per_sec.max(1e-6);
@@ -1484,11 +1520,11 @@ fn run_stage_loop<B: PrimBackend + TrainBackend>(
                 "progress": (step_1 as f64) / (total_steps as f64),
                 "eta_secs": eta_secs as u64,
                 "lr": lr,
-                "loss": loss,
+                "loss": last_loss,
                 "metrics": {
-                    "tdt": tdt_l,
-                    "ctc": ctc_l,
-                    "enc_kd": kd_l,
+                    "tdt": last_tdt,
+                    "ctc": last_ctc,
+                    "enc_kd": last_kd,
                     "steps_per_sec": (steps_per_sec * 100.0).round() / 100.0,
                 },
                 "qat_mode": model.qat_mode.scheme_name(),
@@ -1501,6 +1537,10 @@ fn run_stage_loop<B: PrimBackend + TrainBackend>(
                 .join(format!("{phase}_step_{step_1:06}.safetensors"));
             save_asr_checkpoint(&ckpt, model, step_1)?;
         }
+    }
+
+    if let Some(ref e) = ema {
+        e.copy_to(&model_params);
     }
 
     Ok((total_steps, last_loss, last_tdt, last_ctc, last_kd, false))
@@ -1544,6 +1584,8 @@ fn train_zapformer_source<B: PrimBackend + TrainBackend>(
     }
 
     let seq_ops = Arc::new(dev.backend().load_seq_loss_ops()?);
+    let sb_ops = Arc::new(dev.backend().load_seq_block_ops()?);
+    let optim_ops = dev.backend().load_optim_fused_ops()?;
     let qat_ops = if cfg.qat_mode != QatMode::None {
         Some(Arc::new(dev.backend().load_qat_ops()?))
     } else {
@@ -1573,6 +1615,16 @@ fn train_zapformer_source<B: PrimBackend + TrainBackend>(
     } else {
         cfg.training.qat_lr
     };
+    let stage1_ops = StepOps {
+        seq_ops: &seq_ops,
+        sb_ops: &sb_ops,
+        optim_ops: &optim_ops,
+        qat_ops: if stage1_qat != QatMode::None {
+            qat_ops.as_ref()
+        } else {
+            None
+        },
+    };
     let (s1_done, mut last_loss, mut last_tdt, mut last_ctc, mut last_kd, preempted) =
         run_stage_loop(
             if two_stage { "stage1_distill" } else { "train" },
@@ -1581,12 +1633,7 @@ fn train_zapformer_source<B: PrimBackend + TrainBackend>(
             cfg,
             source,
             teacher_cache,
-            &seq_ops,
-            if stage1_qat != QatMode::None {
-                qat_ops.as_ref()
-            } else {
-                None
-            },
+            &stage1_ops,
             tdt_cfg,
             ctc_cfg,
             stage1_steps,
@@ -1617,6 +1664,12 @@ fn train_zapformer_source<B: PrimBackend + TrainBackend>(
             cfg.quantization.vq_group,
             cfg.seed.wrapping_add(777),
         )?;
+        let stage2_ops = StepOps {
+            seq_ops: &seq_ops,
+            sb_ops: &sb_ops,
+            optim_ops: &optim_ops,
+            qat_ops: qat_ops.as_ref(),
+        };
         let (s2_done, l2, tdt2, ctc2, kd2, preempted2) = run_stage_loop(
             "stage2_qat",
             dev,
@@ -1624,8 +1677,7 @@ fn train_zapformer_source<B: PrimBackend + TrainBackend>(
             cfg,
             source,
             teacher_cache,
-            &seq_ops,
-            qat_ops.as_ref(),
+            &stage2_ops,
             tdt_cfg,
             ctc_cfg,
             cfg.qat_steps,
@@ -1798,7 +1850,21 @@ fn smoke_test_on_device<B: PrimBackend + TrainBackend>(
     );
 
     let seq_ops = Arc::new(dev.backend().load_seq_loss_ops()?);
+    let sb_ops = Arc::new(dev.backend().load_seq_block_ops()?);
+    let optim_ops = dev.backend().load_optim_fused_ops()?;
     let qat_ops = Arc::new(dev.backend().load_qat_ops()?);
+    let fp32_step_ops = StepOps {
+        seq_ops: &seq_ops,
+        sb_ops: &sb_ops,
+        optim_ops: &optim_ops,
+        qat_ops: None,
+    };
+    let qat_step_ops = StepOps {
+        seq_ops: &seq_ops,
+        sb_ops: &sb_ops,
+        optim_ops: &optim_ops,
+        qat_ops: Some(&qat_ops),
+    };
     let tdt_cfg = TdtLossConfig::tdt(0, &cfg.model.tdt_durations)
         .map_err(|e| AudioTrainError::InvalidArg(format!("smoke tdt cfg: {e}")))?
         .with_fastemit(0.001)
@@ -1809,7 +1875,7 @@ fn smoke_test_on_device<B: PrimBackend + TrainBackend>(
         reduction: SeqLossReduction::Mean,
     };
 
-    // 1. FP32 forward -> TDT + CTC loss -> backward -> AdamW step (untied TZF7 model)
+    // 1. FP32 forward -> logit-free FusedLinearTdtLossFn + FusedCtcLossFn -> backward -> AdamW
     let mut model = ZapformerModel::new(dev, cfg.model.clone())?;
     let fp32_params = model.trainable_parameters();
     let mut fp32_opt = AdamW::new(vec![ParamGroup::new(fp32_params.clone(), 1e-3, 0.01)]);
@@ -1817,20 +1883,22 @@ fn smoke_test_on_device<B: PrimBackend + TrainBackend>(
         dev,
         &model,
         &batch,
-        &seq_ops,
-        None,
+        &fp32_step_ops,
         tdt_cfg,
         ctc_cfg,
         0.25,
         2,
         false,
+        Some(42),
         None,
         4,
         8,
         &mut fp32_opt,
         &fp32_params,
         2.0,
-    )?;
+        true,
+    )?
+    .expect("smoke read_losses=true");
 
     // 2. INT4g64 QAT step (`FusedGroupQatSteFn` + backward + AdamW)
     model.set_qat_mode(QatMode::Int4Group64, 16, 0, 0, 42)?;
@@ -1840,20 +1908,22 @@ fn smoke_test_on_device<B: PrimBackend + TrainBackend>(
         dev,
         &model,
         &batch,
-        &seq_ops,
-        Some(&qat_ops),
+        &qat_step_ops,
         tdt_cfg,
         ctc_cfg,
         0.25,
         0,
         false,
         None,
+        None,
         0,
         0,
         &mut int4_opt,
         &int4_params,
         2.0,
-    )?;
+        true,
+    )?
+    .expect("smoke read_losses=true");
 
     // Export TZF7 (INT4g64 + INT8) & verify clean-room `SonaAsrEngine` reload + transcribe!
     let pieces = default_vocab_pieces(cfg.model.vocab_size);
@@ -1876,20 +1946,22 @@ fn smoke_test_on_device<B: PrimBackend + TrainBackend>(
         dev,
         &vq_model,
         &batch,
-        &seq_ops,
-        Some(&qat_ops),
+        &qat_step_ops,
         tdt_cfg,
         ctc_cfg,
         0.25,
         2,
         false,
         None,
+        None,
         0,
         0,
         &mut vq_opt,
         &vq_params,
         2.0,
-    )?;
+        true,
+    )?
+    .expect("smoke read_losses=true");
 
     let mut tzf8_vq_opts =
         TzfExportOptions::new(ExportFormat::Tzf8, QatMode::Vq4d2Bit, pieces.clone());
@@ -1909,20 +1981,22 @@ fn smoke_test_on_device<B: PrimBackend + TrainBackend>(
         dev,
         &vq_model,
         &batch,
-        &seq_ops,
-        Some(&qat_ops),
+        &qat_step_ops,
         tdt_cfg,
         ctc_cfg,
         0.25,
         2,
         false,
         None,
+        None,
         0,
         0,
         &mut rvq_opt,
         &rvq_params,
         2.0,
-    )?;
+        true,
+    )?
+    .expect("smoke read_losses=true");
 
     let mut tzf8_rvq_opts = TzfExportOptions::new(ExportFormat::Tzf8, QatMode::Rvq4d3Bit, pieces);
     tzf8_rvq_opts.vq_k1 = 16;

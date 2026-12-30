@@ -12,11 +12,12 @@ use std::{collections::BTreeMap, sync::Arc};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use tensa_audio_train::{AudioTrainError, Result};
 use tensa_autograd::{
-    Conv1dConfig, Conv2dConfig, FusedGroupQatSteFn, FusedVq4dQatFn, QatScheme, Variable,
+    Conv1dConfig, Conv2dConfig, FusedDepthwiseConv1dFn, FusedGroupQatSteFn, FusedRelPosSdpaFn,
+    FusedSwooshFn, FusedVq4dQatFn, QatScheme, RelPosSdpaConfig, SwooshMode, Variable,
     Vq4dQatConfig, conv1d, conv2d,
 };
 use tensa_nn::{Conv2d, Linear, Module, Parameter, init, join_prefix};
-use tensa_ops::{SharedQatOps, TrainBackend};
+use tensa_ops::{SharedQatOps, SharedSeqBlockOps, TrainBackend};
 use tensa_tensor::{Device, PrimBackend, Tensor};
 
 use crate::config::{QatMode, ZapformerModelConfig};
@@ -285,8 +286,17 @@ pub(crate) fn normalize_4d_blocks(
     (blocks, scales)
 }
 
-/// Exact differentiable `Swash` activation matching `sona_asr_core::math::swash`.
-fn swash<B: PrimBackend>(x: &Variable<B>) -> Result<Variable<B>> {
+/// Exact differentiable `Swash` activation matching `sona_asr_core::math::swash`
+/// (`0.25 * softplus(4x - 1) - 0.08 * x - 0.07831542 == 0.25 * SwooshR(4x)`).
+fn swash<B: PrimBackend + TrainBackend>(
+    x: &Variable<B>,
+    sb_ops: Option<&Arc<SharedSeqBlockOps<B>>>,
+) -> Result<Variable<B>> {
+    if let Some(ops) = sb_ops {
+        let scaled = x.mul_scalar(4.0)?;
+        let sr = FusedSwooshFn::apply(Arc::clone(ops), &scaled, SwooshMode::SwooshR)?;
+        return Ok(sr.mul_scalar(0.25)?);
+    }
     let inner = x.mul_scalar(4.0)?.sub_scalar(1.0)?.softplus()?;
     let y = inner
         .mul_scalar(0.25)?
@@ -295,8 +305,10 @@ fn swash<B: PrimBackend>(x: &Variable<B>) -> Result<Variable<B>> {
     Ok(y)
 }
 
-/// Exact triangular angular-frequency basis matching `sona_asr_core::zapformer::angular_freq_basis`.
-fn angular_freq_basis_host(t: usize, num_freqs: usize) -> Vec<f32> {
+/// Exact triangular angular-frequency basis matching `sona_asr_core::zapformer::angular_freq_basis`
+/// stored in reversed lag order (`row[i + (t - 1) - j] == basis[j - i + (t - 1)]`) for zero-copy
+/// consumption by [`FusedRelPosSdpaFn`].
+fn angular_freq_basis_rev_host(t: usize, num_freqs: usize) -> Vec<f32> {
     let low = 0.001_f64;
     let lo = low.ln();
     let hi = (1.0 + low).ln();
@@ -332,8 +344,9 @@ fn angular_freq_basis_host(t: usize, num_freqs: usize) -> Vec<f32> {
     for d in 1..t {
         let dt = d as f64;
         let t2 = dt * dt;
-        let pos_off = (zero_idx + d) * nf2;
-        let neg_off = (zero_idx - d) * nf2;
+        // Reversed lag order: `i - j = -d` (i.e. `j - i = +d`) lands at `zero_idx - d`.
+        let pos_off = (zero_idx - d) * nf2;
+        let neg_off = (zero_idx + d) * nf2;
         for k in 0..num_freqs {
             let c = freqs[k];
             let (s0, c0) = (c * dt).sin_cos();
@@ -368,7 +381,12 @@ pub struct QatMatrix<B: PrimBackend> {
 }
 
 impl<B: PrimBackend> QatMatrix<B> {
-    fn new_kaiming(dev: &Device<B>, rows: usize, cols: usize, scale: f32) -> Result<Self> {
+    pub(crate) fn new_kaiming(
+        dev: &Device<B>,
+        rows: usize,
+        cols: usize,
+        scale: f32,
+    ) -> Result<Self> {
         let mut w = init::kaiming_uniform(dev, [rows, cols], 5.0_f32.sqrt())?;
         if (scale - 1.0).abs() > 1e-6 {
             w = w.mul_scalar(scale)?;
@@ -381,7 +399,7 @@ impl<B: PrimBackend> QatMatrix<B> {
         })
     }
 
-    fn new_normal(dev: &Device<B>, rows: usize, cols: usize, std: f32) -> Result<Self> {
+    pub(crate) fn new_normal(dev: &Device<B>, rows: usize, cols: usize, std: f32) -> Result<Self> {
         let w = Tensor::randn_scaled(dev, [rows, cols], 0.0, std)?;
         Ok(Self {
             weight: Parameter::new(w),
@@ -392,7 +410,7 @@ impl<B: PrimBackend> QatMatrix<B> {
     }
 
     /// Configures QAT on this matrix, initializing `C1`/`C2` codebooks via 4D k-means when needed.
-    fn configure_qat(&mut self, spec: QatSpec, seed: u64) -> Result<()> {
+    pub(crate) fn configure_qat(&mut self, spec: QatSpec, seed: u64) -> Result<()> {
         self.spec = spec;
         match spec {
             QatSpec::Vq4d { k1, k2, group } => {
@@ -444,7 +462,11 @@ impl<B: PrimBackend> QatMatrix<B> {
         Ok(())
     }
 
-    fn collect_codebook_params(&self, prefix: &str, out: &mut BTreeMap<String, Parameter<B>>) {
+    pub(crate) fn collect_codebook_params(
+        &self,
+        prefix: &str,
+        out: &mut BTreeMap<String, Parameter<B>>,
+    ) {
         if let Some(ref c1) = self.c1 {
             out.insert(format!("{prefix}.__vq_c1"), c1.clone());
         }
@@ -453,7 +475,7 @@ impl<B: PrimBackend> QatMatrix<B> {
         }
     }
 
-    fn extract_codebooks(&self) -> Result<Option<VqCodebookPair>> {
+    pub(crate) fn extract_codebooks(&self) -> Result<Option<VqCodebookPair>> {
         let Some(ref c1) = self.c1 else {
             return Ok(None);
         };
@@ -473,7 +495,10 @@ impl<B: PrimBackend> QatMatrix<B> {
 }
 
 impl<B: PrimBackend + TrainBackend> QatMatrix<B> {
-    fn effective_weight(&self, qat_ops: Option<&Arc<SharedQatOps<B>>>) -> Result<Variable<B>> {
+    pub(crate) fn effective_weight(
+        &self,
+        qat_ops: Option<&Arc<SharedQatOps<B>>>,
+    ) -> Result<Variable<B>> {
         let w = self.weight.var();
         let Some(ops) = qat_ops else {
             return Ok(w);
@@ -534,7 +559,7 @@ pub struct QatLinear<B: PrimBackend> {
 }
 
 impl<B: PrimBackend> QatLinear<B> {
-    fn new(
+    pub(crate) fn new(
         dev: &Device<B>,
         in_features: usize,
         out_features: usize,
@@ -556,19 +581,19 @@ impl<B: PrimBackend> QatLinear<B> {
         Ok(Self { mat, bias })
     }
 
-    fn named_params(&self, prefix: &str, out: &mut BTreeMap<String, Parameter<B>>) {
+    pub(crate) fn named_params(&self, prefix: &str, out: &mut BTreeMap<String, Parameter<B>>) {
         out.insert(join_prefix(prefix, "weight"), self.mat.weight.clone());
         if let Some(ref b) = self.bias {
             out.insert(join_prefix(prefix, "bias"), b.clone());
         }
     }
 
-    fn collect_codebooks(&self, prefix: &str, out: &mut BTreeMap<String, Parameter<B>>) {
+    pub(crate) fn collect_codebooks(&self, prefix: &str, out: &mut BTreeMap<String, Parameter<B>>) {
         self.mat
             .collect_codebook_params(&join_prefix(prefix, "weight"), out);
     }
 
-    fn extract_codebooks(
+    pub(crate) fn extract_codebooks(
         &self,
         prefix: &str,
         out: &mut BTreeMap<String, VqCodebookPair>,
@@ -579,7 +604,7 @@ impl<B: PrimBackend> QatLinear<B> {
         Ok(())
     }
 
-    fn configure_qat_named(
+    pub(crate) fn configure_qat_named(
         &mut self,
         prefix: &str,
         mode: QatMode,
@@ -596,7 +621,7 @@ impl<B: PrimBackend> QatLinear<B> {
 }
 
 impl<B: PrimBackend + TrainBackend> QatLinear<B> {
-    fn forward(
+    pub(crate) fn forward(
         &self,
         x: &Variable<B>,
         qat_ops: Option<&Arc<SharedQatOps<B>>>,
@@ -843,6 +868,7 @@ impl<B: PrimBackend + TrainBackend> ZapEmbed<B> {
     fn forward(
         &self,
         feats: &Variable<B>,
+        sb_ops: Option<&Arc<SharedSeqBlockOps<B>>>,
         qat_ops: Option<&Arc<SharedQatOps<B>>>,
     ) -> Result<Variable<B>> {
         let dims = feats.dims();
@@ -858,15 +884,15 @@ impl<B: PrimBackend + TrainBackend> ZapEmbed<B> {
             )));
         }
         let x = feats.reshape([b, 1, t, f])?;
-        let x = swash(&self.conv0.forward(&x)?)?;
-        let x = swash(&self.conv3.forward(&x)?)?;
-        let x_res = swash(&self.conv5.forward(&x)?)?; // [B, c2, tc, 19]
+        let x = swash(&self.conv0.forward(&x)?, sb_ops)?;
+        let x = swash(&self.conv3.forward(&x)?, sb_ops)?;
+        let x_res = swash(&self.conv5.forward(&x)?, sb_ops)?; // [B, c2, tc, 19]
         let tc = x_res.dims()[2];
 
         let dw_b = self.dw.bias.as_ref().map(Parameter::var);
         let y = conv2d(&x_res, &self.dw.weight.var(), dw_b.as_ref(), self.dw.cfg)?;
         let y_tfc = y.permute(&[0, 2, 3, 1])?; // [B, tc, 19, c2]
-        let h = swash(&self.pw1.forward(&y_tfc, qat_ops)?)?;
+        let h = swash(&self.pw1.forward(&y_tfc, qat_ops)?, sb_ops)?;
         let z_tfc = self
             .pw2
             .forward(&h, qat_ops)?
@@ -1054,26 +1080,38 @@ impl<B: PrimBackend + TrainBackend> ZapConv<B> {
         &self,
         x: &Variable<B>,
         inv_counts: &Variable<B>,
+        sb_ops: Option<&Arc<SharedSeqBlockOps<B>>>,
         qat_ops: Option<&Arc<SharedQatOps<B>>>,
     ) -> Result<Variable<B>> {
         let xy = self.in_proj.forward(&x.mul_scalar(3.0)?, qat_ops)?;
         let x_part = xy.narrow(-1, 0, self.dim)?;
         let y_gate = xy.narrow(-1, self.dim, self.dim)?.sigmoid()?;
 
-        let x_bdt = x_part.transpose(1, 2)?;
-        let x_pad = x_bdt.pad(&[(0, 0), (0, 0), (self.kernel - 1, 0)], 0.0)?;
-        let dw_bdt = conv1d(
-            &x_pad,
-            &self.dw_w.var(),
-            None,
-            Conv1dConfig {
-                stride: 1,
-                padding: 0,
-                dilation: 1,
-                groups: self.dim,
-            },
-        )?;
-        let dw = dw_bdt.transpose(1, 2)?;
+        let dw = if let Some(ops) = sb_ops {
+            let dw_w_ck = self.dw_w.var().reshape([self.dim, self.kernel])?;
+            FusedDepthwiseConv1dFn::apply(
+                Arc::clone(ops),
+                &x_part,
+                &dw_w_ck,
+                None,
+                self.kernel.saturating_sub(1),
+            )?
+        } else {
+            let x_bdt = x_part.transpose(1, 2)?;
+            let x_pad = x_bdt.pad(&[(0, 0), (0, 0), (self.kernel - 1, 0)], 0.0)?;
+            let dw_bdt = conv1d(
+                &x_pad,
+                &self.dw_w.var(),
+                None,
+                Conv1dConfig {
+                    stride: 1,
+                    padding: 0,
+                    dilation: 1,
+                    groups: self.dim,
+                },
+            )?;
+            dw_bdt.transpose(1, 2)?
+        };
 
         let wm_w = self.wm_w.var().reshape([1, 1, self.dim])?;
         let wm = x_part.cumsum(1)?.mul(inv_counts)?.mul(&wm_w)?;
@@ -1205,10 +1243,11 @@ impl<B: PrimBackend + TrainBackend> ZapAttn<B> {
         &self,
         x_qkp: &Variable<B>,
         x_vg: &Variable<B>,
-        basis_var: &Variable<B>,
-        lag_idx: &Tensor<B>,
-        attn_mask: Option<&Variable<B>>,
+        basis_rev_var: &Variable<B>,
+        chunk_s: usize,
+        left_chunks: usize,
         inv_counts: &Variable<B>,
+        sb_ops: &Arc<SharedSeqBlockOps<B>>,
         qat_ops: Option<&Arc<SharedQatOps<B>>>,
     ) -> Result<Variable<B>> {
         let dims = x_qkp.dims();
@@ -1223,8 +1262,7 @@ impl<B: PrimBackend + TrainBackend> ZapAttn<B> {
         let q = qkp
             .narrow(-1, 0, qdim)?
             .reshape([b, t, h, qd])?
-            .transpose(1, 2)?
-            .mul_scalar(1.0 / (qd as f32).sqrt())?;
+            .transpose(1, 2)?;
         let k = qkp
             .narrow(-1, qdim, qdim)?
             .reshape([b, t, h, qd])?
@@ -1234,20 +1272,13 @@ impl<B: PrimBackend + TrainBackend> ZapAttn<B> {
             .reshape([b, t, h, pd])?
             .transpose(1, 2)?;
 
-        // Relative positional scores: rwb = rel_w @ basis^T -> [h, pd, n_lags]
-        let rwb = self
+        // Relative positional projection: `r_proj = [H, 2*T - 1, pd]` for O(T) FusedRelPosSdpaFn
+        let r_proj = self
             .rel_w
             .var()
-            .matmul_transposed(basis_var, false, true)?
-            .reshape([1, h, pd, n_lags])?;
-        let pos_all = p.matmul(&rwb)?.reshape([b * h, t * n_lags])?;
-        let pos = pos_all.index_select(1, lag_idx)?.reshape([b, h, t, t])?;
-
-        let mut scores = q.matmul_transposed(&k, false, true)?.add(&pos)?;
-        if let Some(mask) = attn_mask {
-            scores = scores.add(mask)?;
-        }
-        let probs = scores.softmax(-1)?;
+            .matmul_transposed(basis_rev_var, false, true)?
+            .reshape([h, pd, n_lags])?
+            .transpose(1, 2)?;
 
         let vg = self.vg_in_proj.forward(x_vg, qat_ops)?;
         let v_raw = vg.narrow(-1, 0, vdim)?;
@@ -1259,10 +1290,17 @@ impl<B: PrimBackend + TrainBackend> ZapAttn<B> {
         let wm = v_gated.cumsum(1)?.mul(inv_counts)?.mul(&wm_w)?;
 
         let v_heads = v_gated.reshape([b, t, h, vd])?.transpose(1, 2)?;
-        let out_v = probs
-            .matmul(&v_heads)?
-            .transpose(1, 2)?
-            .reshape([b, t, vdim])?;
+        let out_v = FusedRelPosSdpaFn::apply(
+            Arc::clone(sb_ops),
+            &q,
+            &k,
+            &v_heads,
+            Some(&p),
+            Some(&r_proj),
+            RelPosSdpaConfig::chunked(chunk_s, left_chunks),
+        )?
+        .transpose(1, 2)?
+        .reshape([b, t, vdim])?;
         let out_gated = out_v.add(&wm)?.mul(&g_out)?;
         self.out_proj.forward(&out_gated, qat_ops)
     }
@@ -1407,20 +1445,28 @@ impl<B: PrimBackend + TrainBackend> ZapLayer<B> {
     fn forward(
         &self,
         src: &Variable<B>,
-        basis_var: &Variable<B>,
-        lag_idx: &Tensor<B>,
-        attn_mask: Option<&Variable<B>>,
+        basis_rev_var: &Variable<B>,
+        chunk_s: usize,
+        left_chunks: usize,
         step_counts: &Variable<B>,
         inv_counts: &Variable<B>,
+        sb_ops: &Arc<SharedSeqBlockOps<B>>,
         qat_ops: Option<&Arc<SharedQatOps<B>>>,
     ) -> Result<Variable<B>> {
         let mut h = src.add(&self.ff1.forward(src, qat_ops)?)?;
-        let sa = self
-            .attn
-            .forward(src, &h, basis_var, lag_idx, attn_mask, inv_counts, qat_ops)?;
+        let sa = self.attn.forward(
+            src,
+            &h,
+            basis_rev_var,
+            chunk_s,
+            left_chunks,
+            inv_counts,
+            sb_ops,
+            qat_ops,
+        )?;
         h = h.add(&sa)?;
         if let Some(ref conv) = self.conv {
-            let cv = conv.forward(&h, inv_counts, qat_ops)?;
+            let cv = conv.forward(&h, inv_counts, Some(sb_ops), qat_ops)?;
             h = h.add(&cv)?;
             if let Some(ref ff2) = self.ff2 {
                 h = h.add(&ff2.forward(&h, qat_ops)?)?;
@@ -1553,6 +1599,7 @@ impl<B: PrimBackend + TrainBackend> ZapStack<B> {
         x_full: &Variable<B>,
         chunk_size: usize,
         left_chunks: usize,
+        sb_ops: &Arc<SharedSeqBlockOps<B>>,
         qat_ops: Option<&Arc<SharedQatOps<B>>>,
     ) -> Result<Variable<B>> {
         let dims = x_full.dims();
@@ -1570,46 +1617,17 @@ impl<B: PrimBackend + TrainBackend> ZapStack<B> {
         let mut src = src0.mul(&self.input_scale.var())?;
 
         let n_lags = 2 * t - 1;
-        let basis_host = angular_freq_basis_host(t, self.num_freqs);
-        let basis_var = Variable::constant(Tensor::from_slice_f32(
+        let basis_rev_host = angular_freq_basis_rev_host(t, self.num_freqs);
+        let basis_rev_var = Variable::constant(Tensor::from_slice_f32(
             dev,
-            &basis_host,
+            &basis_rev_host,
             [n_lags, 2 * self.num_freqs],
         )?);
-
-        let mut lag_host = Vec::with_capacity(t * t);
-        for i in 0..t {
-            let base = i * n_lags + (t - 1 - i);
-            for j in 0..t {
-                lag_host.push((base + j) as i32);
-            }
-        }
-        let lag_idx = Tensor::from_slice_i32(dev, &lag_host, [t * t])?;
 
         let chunk_s = if chunk_size >= self.ds {
             chunk_size / self.ds
         } else {
             0
-        };
-        let attn_mask = if chunk_s > 0 {
-            let mut m = vec![0.0f32; t * t];
-            for i in 0..t {
-                let tc = i.checked_div(chunk_s).unwrap_or(0);
-                let lo_j = tc.saturating_sub(left_chunks) * chunk_s;
-                let hi_j = ((tc + 1) * chunk_s).min(t);
-                for j in 0..t {
-                    if j < lo_j || j >= hi_j {
-                        m[i * t + j] = -1000.0;
-                    }
-                }
-            }
-            Some(Variable::constant(Tensor::from_slice_f32(
-                dev,
-                &m,
-                [1, 1, t, t],
-            )?))
-        } else {
-            None
         };
 
         let counts_host: Vec<f32> = (1..=t).map(|k| k as f32).collect();
@@ -1620,11 +1638,12 @@ impl<B: PrimBackend + TrainBackend> ZapStack<B> {
         for (l, layer) in self.layers.iter().enumerate() {
             src = layer.forward(
                 &src,
-                &basis_var,
-                &lag_idx,
-                attn_mask.as_ref(),
+                &basis_rev_var,
+                chunk_s,
+                left_chunks,
                 &step_counts,
                 &inv_counts,
+                sb_ops,
                 qat_ops,
             )?;
             let rl = self.residual_scales.var().narrow(0, l + 1, 1)?;
@@ -1875,7 +1894,14 @@ impl<B: PrimBackend> ZapJoiner<B> {
         } else {
             Some(QatMatrix::new_kaiming(dev, cfg.vocab_size, jdim, 0.5)?)
         };
-        let output_bias = Parameter::new(init::zeros(dev, [cfg.vocab_size])?);
+        // Mild negative blank prior for large tied-embedding vocabularies prevents early
+        // all-blank collapse when training from random initialization.
+        let mut init_bias = vec![0.0_f32; cfg.vocab_size];
+        if cfg.tied_output_embed && cfg.vocab_size >= 512 {
+            init_bias[0] = -1.5;
+        }
+        let output_bias =
+            Parameter::new(Tensor::from_slice_f32(dev, &init_bias, [cfg.vocab_size])?);
         let duration_linear = if cfg.num_durations > 0 {
             Some(QatLinear::new(dev, jdim, cfg.num_durations, true, 0.5)?)
         } else {
@@ -1982,15 +2008,25 @@ impl<B: PrimBackend> ZapJoiner<B> {
     }
 }
 
+struct JoinerJointParts<B: PrimBackend> {
+    joint: Variable<B>,
+    out_w: Variable<B>,
+    out_b: Variable<B>,
+    dur_logits: Option<Variable<B>>,
+}
+
 impl<B: PrimBackend + TrainBackend> ZapJoiner<B> {
-    fn forward_pruned(
+    /// Computes pre-projection `joint` (`[B, T_out, S, jdim]`), effective output weight `[V, jdim]`,
+    /// output bias `[V]`, and optional duration logits `[B, T_out, S, D]` WITHOUT materializing
+    /// full `[B, T_out, S, V]` token logits — ready for logit-free [`tensa_autograd::FusedLinearTdtLossFn`].
+    fn forward_joint_pruned(
         &self,
         enc_out: &Variable<B>,
         dec_out: &Variable<B>,
         tied_emb_w: &Variable<B>,
         qat_ops: Option<&Arc<SharedQatOps<B>>>,
         pruned_dp: Option<(&Tensor<B>, usize)>,
-    ) -> Result<(Variable<B>, Option<Variable<B>>)> {
+    ) -> Result<JoinerJointParts<B>> {
         let ep = self.encoder_proj.forward(enc_out, qat_ops)?; // [B, T_out, jdim]
         let dp = self.decoder_proj.forward(dec_out, qat_ops)?; // [B, U+1, jdim]
         let (b, t_out, jdim) = (ep.dims()[0], ep.dims()[1], ep.dims()[2]);
@@ -2009,25 +2045,60 @@ impl<B: PrimBackend + TrainBackend> ZapJoiner<B> {
         };
 
         let out_b = self.output_bias.var();
-        let tok_logits = if self.tied_output_embed {
-            joint.linear(tied_emb_w, Some(&out_b))?
+        let out_w = if self.tied_output_embed {
+            tied_emb_w.clone()
         } else {
             let ow = self.output_weight.as_ref().ok_or_else(|| {
                 AudioTrainError::InvalidArg("missing joiner output_weight".into())
             })?;
-            let w = ow.effective_weight(qat_ops)?;
-            joint.linear(&w, Some(&out_b))?
+            ow.effective_weight(qat_ops)?
         };
         let dur_logits = self
             .duration_linear
             .as_ref()
             .map(|dl| dl.forward(&joint, qat_ops))
             .transpose()?;
-        Ok((tok_logits, dur_logits))
+        Ok(JoinerJointParts {
+            joint,
+            out_w,
+            out_b,
+            dur_logits,
+        })
+    }
+
+    fn forward_pruned(
+        &self,
+        enc_out: &Variable<B>,
+        dec_out: &Variable<B>,
+        tied_emb_w: &Variable<B>,
+        qat_ops: Option<&Arc<SharedQatOps<B>>>,
+        pruned_dp: Option<(&Tensor<B>, usize)>,
+    ) -> Result<(Variable<B>, Option<Variable<B>>)> {
+        let parts = self.forward_joint_pruned(enc_out, dec_out, tied_emb_w, qat_ops, pruned_dp)?;
+        let tok_logits = parts.joint.linear(&parts.out_w, Some(&parts.out_b))?;
+        Ok((tok_logits, parts.dur_logits))
     }
 }
 
 // --------------------------------------------------------------------------- Full ZapformerModel
+
+/// Pre-projection joiner outputs of [`ZapformerModel::forward_joint_pruned`] for logit-free
+/// [`tensa_autograd::FusedLinearTdtLossFn`].
+#[derive(Debug, Clone)]
+pub struct ZapformerJointOutput<B: PrimBackend> {
+    /// Encoder output states `[B, T_out, enc_dim]`.
+    pub enc_out: Variable<B>,
+    /// Pre-projection joint states `[B, T_out, S, joiner_dim]`.
+    pub joint: Variable<B>,
+    /// Effective output projection weight `[vocab_size, joiner_dim]`.
+    pub out_weight: Variable<B>,
+    /// Output bias `[vocab_size]`.
+    pub out_bias: Variable<B>,
+    /// Optional joiner TDT duration logits `[B, T_out, S, num_durations]`.
+    pub dur_logits: Option<Variable<B>>,
+    /// Optional auxiliary CTC logits `[B, T_out, vocab_size]`.
+    pub ctc_logits: Option<Variable<B>>,
+}
 
 /// Forward outputs of [`ZapformerModel::forward`].
 #[derive(Debug, Clone)]
@@ -2210,19 +2281,22 @@ impl<B: PrimBackend> ZapformerModel<B> {
 }
 
 impl<B: PrimBackend + TrainBackend> ZapformerModel<B> {
-    /// Runs the full Zapformer v10 acoustic encoder (`[B, T_in, 80] -> [B, T_out, enc_dim]`).
+    /// Runs the full Zapformer v10 acoustic encoder (`[B, T_in, 80] -> [B, T_out, enc_dim]`)
+    /// using cached `tensa 0.20.1` fused `SharedSeqBlockOps` (`FusedRelPosSdpaFn`,
+    /// `FusedDepthwiseConv1dFn`, `FusedSwooshFn`).
     ///
     /// # Errors
     /// Propagates backend or shape errors.
-    pub fn encode(
+    pub fn encode_with_ops(
         &self,
         feats: &Variable<B>,
         lang_idx: usize,
         chunk_size: usize,
         left_frames: usize,
+        sb_ops: &Arc<SharedSeqBlockOps<B>>,
         qat_ops: Option<&Arc<SharedQatOps<B>>>,
     ) -> Result<Variable<B>> {
-        let mut e = self.embed.forward(feats, qat_ops)?; // [B, tc, d0]
+        let mut e = self.embed.forward(feats, Some(sb_ops), qat_ops)?; // [B, tc, d0]
         let (b, tc, d0) = (e.dims()[0], e.dims()[1], e.dims()[2]);
         let l_idx = lang_idx.min(self.cfg.n_langs.saturating_sub(1));
         let lang_vec = self
@@ -2247,7 +2321,7 @@ impl<B: PrimBackend + TrainBackend> ZapformerModel<B> {
 
         let left_chunks = left_frames.checked_div(chunk_size).unwrap_or(0);
         for st in &self.stacks {
-            e = st.forward(&e, chunk_size, left_chunks, qat_ops)?;
+            e = st.forward(&e, chunk_size, left_chunks, sb_ops, qat_ops)?;
         }
 
         let out_ds = self.cfg.output_downsampling_factor;
@@ -2255,6 +2329,59 @@ impl<B: PrimBackend + TrainBackend> ZapformerModel<B> {
         let e_trim = e.narrow(1, 0, t_out * out_ds)?;
         let e_out = e_trim.reshape([b, t_out, d0 * out_ds])?;
         self.out_norm.forward(&e_out)
+    }
+
+    /// Runs the full Zapformer v10 acoustic encoder (`[B, T_in, 80] -> [B, T_out, enc_dim]`).
+    ///
+    /// # Errors
+    /// Propagates backend or shape errors.
+    pub fn encode(
+        &self,
+        feats: &Variable<B>,
+        lang_idx: usize,
+        chunk_size: usize,
+        left_frames: usize,
+        qat_ops: Option<&Arc<SharedQatOps<B>>>,
+    ) -> Result<Variable<B>> {
+        let sb_ops = Arc::new(feats.device().backend().load_seq_block_ops()?);
+        self.encode_with_ops(feats, lang_idx, chunk_size, left_frames, &sb_ops, qat_ops)
+    }
+
+    /// Runs the complete encoder + stateless 2-conv decoder + pre-projection pruned joiner
+    /// (`[B, T_out, S, joiner_dim]`) for zero-logit [`tensa_autograd::FusedLinearTdtLossFn`].
+    ///
+    /// # Errors
+    /// Propagates shape or execution errors.
+    pub fn forward_joint_pruned(
+        &self,
+        feats: &Variable<B>,
+        padded_targets: &Tensor<B>,
+        lang_idx: usize,
+        chunk_size: usize,
+        left_frames: usize,
+        sb_ops: &Arc<SharedSeqBlockOps<B>>,
+        qat_ops: Option<&Arc<SharedQatOps<B>>>,
+        pruned_dp: Option<(&Tensor<B>, usize)>,
+    ) -> Result<ZapformerJointOutput<B>> {
+        let enc_out =
+            self.encode_with_ops(feats, lang_idx, chunk_size, left_frames, sb_ops, qat_ops)?;
+        let (dec_out, emb_w) = self.decoder.forward(padded_targets, qat_ops)?;
+        let parts = self
+            .joiner
+            .forward_joint_pruned(&enc_out, &dec_out, &emb_w, qat_ops, pruned_dp)?;
+        let ctc_logits = self
+            .ctc_head
+            .as_ref()
+            .map(|h| h.forward(&enc_out))
+            .transpose()?;
+        Ok(ZapformerJointOutput {
+            enc_out,
+            joint: parts.joint,
+            out_weight: parts.out_w,
+            out_bias: parts.out_b,
+            dur_logits: parts.dur_logits,
+            ctc_logits,
+        })
     }
 
     /// Runs the complete encoder + stateless 2-conv decoder + TDT joiner (+ optional CTC head).

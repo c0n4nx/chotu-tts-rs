@@ -3,7 +3,7 @@
 [package]
 name = "sona-asr-train"
 description = "Pure-Rust GPU Zapformer v10 + TDT + CTC + 4D-VQ QAT ASR trainer powered by tensa (Metal & CUDA)"
-version = "0.1.2"
+version = "0.2.0"
 authors = ["Tyr Chen <tyr.chen@gmail.com>"]
 edition = "2024"
 rust-version = "1.88"
@@ -35,22 +35,22 @@ rand = "0.9"
 safetensors = "0.8.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
-tensa-audio-train = "0.20.0"
-tensa-autograd = "0.20.0"
-tensa-core = "0.20.0"
-tensa-cpu = "0.20.0"
-tensa-nn = "0.20.0"
-tensa-ops = "0.20.0"
-tensa-optim = "0.20.0"
-tensa-tensor = "0.20.0"
+tensa-audio-train = "0.20.1"
+tensa-autograd = "0.20.1"
+tensa-core = "0.21.0"
+tensa-cpu = "0.20.1"
+tensa-nn = "0.20.1"
+tensa-ops = "0.20.1"
+tensa-optim = "0.20.1"
+tensa-tensor = "0.20.1"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-tensa-metal = "0.20.0"
+tensa-metal = "0.20.1"
 
 [dependencies.tensa-cuda]
-version = "0.20.0"
+version = "0.20.1"
 optional = true
 
 [dev-dependencies]

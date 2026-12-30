@@ -7,8 +7,10 @@ use std::{path::PathBuf, sync::Arc};
 use clap::{Parser, Subcommand, ValueEnum};
 use sona_asr_train::{
     AsrVocab, ExportFormat, QatMode, TeacherEncCache, TzfExportOptions, ZapformerModel,
-    ZapformerTrainConfig, export_model_to_tzf, load_asr_checkpoint, load_fbank_mmap_dataset,
-    load_manifest_jsonl, run_smoke_test, train_zapformer, train_zapformer_mmap,
+    ZapformerTrainConfig, ZipformerTrainConfig, ZipformerV9aConfig, ZipformerV9aModel,
+    export_model_to_tzf, export_zipformer_to_tzf, load_asr_checkpoint, load_fbank_mmap_dataset,
+    load_manifest_jsonl, load_zipformer_checkpoint, run_smoke_test, run_zipformer_smoke_test,
+    train_zapformer, train_zapformer_mmap, train_zipformer_mmap,
 };
 use tensa_audio_train::{AudioTrainError, Result};
 use tensa_cpu::CpuContext;
@@ -22,6 +24,8 @@ enum PresetArg {
     MicroVq4m,
     MicroRvq4m,
     Micro4mBilingual,
+    /// Native pure-Rust `Zipformer v9a` (`Sona-Zip-7M`, 5,416 vocab, ~6.4 MiB 3-bit 4D-RVQ).
+    Zip7m,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -37,7 +41,7 @@ enum DeviceArg {
 #[derive(Debug, Parser)]
 #[command(
     name = "sona-asr-train",
-    about = "Pure-Rust GPU Zapformer v10 + TDT + CTC + EncKD + 4D-VQ QAT ASR trainer powered by tensa 0.20"
+    about = "Pure-Rust GPU Zapformer v10 & Zipformer v9a + TDT + CTC + EncKD + 4D-VQ QAT ASR trainer powered by tensa 0.20.1"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -168,7 +172,9 @@ fn load_config(recipe: Option<&PathBuf>, preset: PresetArg) -> Result<ZapformerT
             PresetArg::Nano8m => ZapformerTrainConfig::preset_nano_8m(),
             PresetArg::MicroVq4m => ZapformerTrainConfig::preset_micro_vq_4m(),
             PresetArg::MicroRvq4m => ZapformerTrainConfig::preset_micro_rvq_4m(),
-            PresetArg::Micro4mBilingual => ZapformerTrainConfig::preset_micro_4m_bilingual(),
+            PresetArg::Micro4mBilingual | PresetArg::Zip7m => {
+                ZapformerTrainConfig::preset_micro_4m_bilingual()
+            }
         })
     }
 }
@@ -178,6 +184,7 @@ fn run() -> Result<bool> {
     match cli.cmd {
         Command::SmokeTest => {
             let rep = run_smoke_test()?;
+            let (zip_fp32, zip_qat, zip_tzf8_bytes) = run_zipformer_smoke_test()?;
             info!(
                 backends = ?rep.backends,
                 fp32_loss = rep.fp32_loss,
@@ -187,7 +194,10 @@ fn run() -> Result<bool> {
                 tzf7_bytes = rep.tzf7_bytes,
                 tzf8_vq_bytes = rep.tzf8_vq_bytes,
                 tzf8_rvq_bytes = rep.tzf8_rvq_bytes,
-                "smoke-test passed"
+                zip_fp32,
+                zip_qat,
+                zip_tzf8_bytes,
+                "smoke-test passed (Zapformer v10 + Zipformer v9a)"
             );
             Ok(false)
         }
@@ -216,6 +226,133 @@ fn run() -> Result<bool> {
             save_every,
             seed,
         } => {
+            if recipe.is_none() && preset == PresetArg::Zip7m {
+                let cache_dir = fbank_cache.ok_or_else(|| {
+                    AudioTrainError::InvalidArg(
+                        "--preset zip7m requires --fbank-cache <dir>".to_owned(),
+                    )
+                })?;
+                let mut zcfg = ZipformerTrainConfig::sona_zip_7m_default();
+                zcfg.out_dir = out_dir;
+                zcfg.log_every = log_every;
+                zcfg.save_every = save_every;
+                zcfg.seed = seed;
+                zcfg.init_weights = init_weights;
+                if let Some(s) = steps {
+                    zcfg.steps = s;
+                }
+                if let Some(qs) = qat_steps {
+                    zcfg.qat_steps = qs;
+                }
+                if let Some(bs) = batch_size {
+                    zcfg.batch_size = bs;
+                }
+                if let Some(q) = qat {
+                    zcfg.qat_mode = q;
+                }
+                if let Some(v) = lr {
+                    zcfg.lr = v;
+                }
+                if let Some(v) = qat_lr {
+                    zcfg.qat_lr = v;
+                }
+                if let Some(pr) = prune_range {
+                    zcfg.prune_range = pr;
+                }
+                if let Some(b) = bf16 {
+                    zcfg.bf16 = b;
+                }
+                if let Some(a) = real_mic_aug {
+                    zcfg.real_mic_aug = a;
+                }
+                if let Some(w) = enc_kd_weight {
+                    zcfg.enc_kd_weight = w;
+                }
+                if let Some(out) = export_tzf {
+                    zcfg.export_tzf = Some(out);
+                }
+
+                let vocab_tbl = AsrVocab::from_json_file(&vocab)?;
+                if vocab_tbl.len() != zcfg.model.vocab_size {
+                    return Err(AudioTrainError::InvalidArg(format!(
+                        "vocab size ({}) does not match zip7m model.vocab_size ({})",
+                        vocab_tbl.len(),
+                        zcfg.model.vocab_size
+                    )));
+                }
+                let teacher_cache = match teacher_enc_cache {
+                    Some(ref dir) => Some(TeacherEncCache::open(dir)?),
+                    None => None,
+                };
+                let ds = load_fbank_mmap_dataset(&cache_dir, &vocab_tbl)?;
+                let rep = match device {
+                    DeviceArg::Cpu => {
+                        let dev = Device::new(Arc::new(CpuContext::new()))?;
+                        train_zipformer_mmap(
+                            &dev,
+                            &zcfg,
+                            &ds,
+                            teacher_cache.as_ref(),
+                            Some(&vocab_tbl.pieces),
+                        )?
+                    }
+                    #[cfg(feature = "cuda")]
+                    DeviceArg::Cuda | DeviceArg::Auto => {
+                        let dev = Device::new(Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?))?;
+                        train_zipformer_mmap(
+                            &dev,
+                            &zcfg,
+                            &ds,
+                            teacher_cache.as_ref(),
+                            Some(&vocab_tbl.pieces),
+                        )?
+                    }
+                    #[cfg(all(target_os = "macos", feature = "cuda"))]
+                    DeviceArg::Metal => {
+                        let dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
+                        train_zipformer_mmap(
+                            &dev,
+                            &zcfg,
+                            &ds,
+                            teacher_cache.as_ref(),
+                            Some(&vocab_tbl.pieces),
+                        )?
+                    }
+                    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+                    DeviceArg::Metal | DeviceArg::Auto => {
+                        let dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
+                        train_zipformer_mmap(
+                            &dev,
+                            &zcfg,
+                            &ds,
+                            teacher_cache.as_ref(),
+                            Some(&vocab_tbl.pieces),
+                        )?
+                    }
+                    #[cfg(all(not(target_os = "macos"), not(feature = "cuda")))]
+                    DeviceArg::Auto => {
+                        let dev = Device::new(Arc::new(CpuContext::new()))?;
+                        train_zipformer_mmap(
+                            &dev,
+                            &zcfg,
+                            &ds,
+                            teacher_cache.as_ref(),
+                            Some(&vocab_tbl.pieces),
+                        )?
+                    }
+                };
+                info!(
+                    arch = "zipformer_v9a",
+                    steps = rep.steps,
+                    final_loss = rep.final_loss,
+                    enc_kd = rep.final_enc_kd_loss,
+                    preempted = rep.preempted,
+                    checkpoint = %rep.final_checkpoint.display(),
+                    "ZipformerV9a training complete"
+                );
+                return Ok(rep.preempted);
+            }
+
             let mut cfg = load_config(recipe.as_ref(), preset)?;
             cfg.out_dir = out_dir;
             cfg.log_every = log_every;
@@ -394,6 +531,42 @@ fn run() -> Result<bool> {
             vq_k2,
             vq_group,
         } => {
+            if recipe.is_none() && preset == PresetArg::Zip7m {
+                let dev = Device::new(Arc::new(CpuContext::new()))?;
+                let model = ZipformerV9aModel::new(&dev, ZipformerV9aConfig::sona_zip_7m())?;
+                let loaded = load_zipformer_checkpoint(&weights, &model, &dev)?;
+                info!(loaded, path = %weights.display(), "loaded ZipformerV9a checkpoint for export");
+                let pieces = match vocab {
+                    Some(ref vp) => AsrVocab::from_json_file(vp)?.pieces,
+                    None => Vec::new(),
+                };
+                let mut opts = TzfExportOptions::new(
+                    ExportFormat::Tzf8,
+                    qat.unwrap_or(QatMode::Rvq4d3Bit),
+                    pieces,
+                );
+                if let Some(k1) = vq_k1 {
+                    opts.vq_k1 = k1;
+                }
+                if let Some(k2) = vq_k2 {
+                    opts.vq_k2 = k2;
+                }
+                if let Some(g) = vq_group {
+                    opts.vq_group = g;
+                }
+                let rep = export_zipformer_to_tzf(&model, &out, &opts)?;
+                info!(
+                    out = %out.display(),
+                    total_bytes = rep.total_bytes,
+                    fp32 = rep.num_fp32_tensors,
+                    int = rep.num_int_tensors,
+                    vq = rep.num_vq_tensors,
+                    verify_frames = rep.verify_frames,
+                    "ZipformerV9a TZF8 export & clean-room reload verification succeeded"
+                );
+                return Ok(false);
+            }
+
             let cfg = load_config(recipe.as_ref(), preset)?;
             let dev = Device::new(Arc::new(CpuContext::new()))?;
             let model = ZapformerModel::new(&dev, cfg.model.clone())?;

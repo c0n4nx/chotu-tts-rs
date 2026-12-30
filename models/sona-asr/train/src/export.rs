@@ -96,15 +96,15 @@ pub struct ExportReport {
     pub verify_frames: usize,
 }
 
-struct EncodedVq4d {
-    c1: Vec<[f32; 4]>,
-    c2: Vec<[f32; 4]>,
-    idx1: Vec<u8>,
-    idx2: Vec<u8>,
-    scales: Vec<f32>,
+pub(crate) struct EncodedVq4d {
+    pub(crate) c1: Vec<[f32; 4]>,
+    pub(crate) c2: Vec<[f32; 4]>,
+    pub(crate) idx1: Vec<u8>,
+    pub(crate) idx2: Vec<u8>,
+    pub(crate) scales: Vec<f32>,
 }
 
-fn encode_vq4d_tensor(
+pub(crate) fn encode_vq4d_tensor(
     data: &[f32],
     shape: (usize, usize),
     vq: (usize, usize, usize),

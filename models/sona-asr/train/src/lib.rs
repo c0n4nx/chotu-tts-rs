@@ -1,4 +1,5 @@
-//! Pure-Rust GPU Zapformer v10 + TDT + CTC + 4D-VQ QAT ASR trainer powered by `tensa 0.20.0`.
+//! Pure-Rust GPU Zapformer v10 & Zipformer v9a + TDT + CTC + 4D-VQ QAT ASR trainer powered by
+//! `tensa 0.20.1`.
 //!
 //! Shares exact feature extraction (`Fbank`), archive serialization (`TzfWriter`), and clean-room
 //! inference verification (`SonaAsrEngine`) directly with `sona-asr-core` for zero train-serve
@@ -10,6 +11,7 @@ pub mod config;
 pub mod export;
 pub mod model;
 pub mod train;
+pub mod zipformer;
 
 pub use config::{
     QatMode, QuantizationRecipeConfig, TrainingRecipeConfig, ZapformerModelConfig,
@@ -20,12 +22,18 @@ pub use export::{
     verify_tzf_reload,
 };
 pub use model::{
-    QatSpec, VqCodebookPair, ZapformerForwardOutput, ZapformerModel, classify_tensor_quant,
-    kmeans_4d,
+    QatSpec, VqCodebookPair, ZapformerForwardOutput, ZapformerJointOutput, ZapformerModel,
+    classify_tensor_quant, kmeans_4d,
 };
 pub use train::{
     AsrBatch, AsrSample, AsrVocab, FbankMmapDataset, SmokeTestReport, TeacherEncCache, TrainReport,
     apply_real_mic_augment, build_pruned_tdt_offsets, f16_to_f32, load_asr_checkpoint,
     load_fbank_mmap_dataset, load_manifest_jsonl, lr_scale, run_smoke_test, save_asr_checkpoint,
     train_zapformer, train_zapformer_mmap,
+};
+pub use zipformer::{
+    ZipformerJointOutput, ZipformerTrainConfig, ZipformerV9aConfig, ZipformerV9aModel,
+    classify_zipformer_quant, export_zipformer_to_tzf, export_zipformer_to_tzf_bytes,
+    load_zipformer_checkpoint, run_zipformer_smoke_test, save_zipformer_checkpoint,
+    train_zipformer_mmap,
 };
