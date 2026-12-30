@@ -490,10 +490,9 @@ fn convert_num_channels<B: PrimBackend>(x: &Variable<B>, target_dim: usize) -> R
     if target_dim < cur {
         return Ok(x.narrow(2, 0, target_dim)?);
     }
-    let pad = Variable::constant(init::zeros(
-        x.device(),
-        [dims[0], dims[1], target_dim - cur],
-    )?);
+    let pad = Variable::constant(
+        init::zeros(x.device(), [dims[0], dims[1], target_dim - cur])?.to_dtype(x.dtype())?,
+    );
     Ok(Variable::cat(&[x, &pad], 2)?)
 }
 
@@ -1266,7 +1265,9 @@ impl<B: PrimBackend + TrainBackend> ZipConvModule<B> {
         } else if cs == self.kernel {
             (le0, re0)
         } else {
-            let pad = Variable::constant(init::zeros(sc.device(), [self.dim, cs - self.kernel])?);
+            let pad = Variable::constant(
+                init::zeros(sc.device(), [self.dim, cs - self.kernel])?.to_dtype(le0.dtype())?,
+            );
             (
                 Variable::cat(&[&le0, &pad], 1)?,
                 Variable::cat(&[&pad, &re0], 1)?,
@@ -1311,7 +1312,9 @@ impl<B: PrimBackend + TrainBackend> ZipConvModule<B> {
         };
         let rp = (cs - (t % cs)) % cs;
         let xch_in = if rp > 0 {
-            let pad = Variable::constant(init::zeros(x.device(), [b, rp, self.dim])?);
+            let pad = Variable::constant(
+                init::zeros(x.device(), [b, rp, self.dim])?.to_dtype(xp.dtype())?,
+            );
             Variable::cat(&[&xp, &pad], 1)?
         } else {
             xp
@@ -1961,7 +1964,10 @@ impl<B: PrimBackend + TrainBackend> ZipformerDecoder<B> {
         };
 
         if let Some(ref l) = self.lstm {
-            let y_in_emb = emb.narrow(1, self.context_size - 1, u_plus_1)?;
+            let _fp32 = AutocastGuard::enter(AutocastPolicy::Off);
+            let y_in_emb = emb
+                .narrow(1, self.context_size - 1, u_plus_1)?
+                .to_dtype(tensa_core::DType::F32)?;
             let dev = padded_targets.device();
             let h0 = Variable::constant(init::zeros(dev, [b, l.hidden])?);
             let c0 = Variable::constant(init::zeros(dev, [b, l.hidden])?);
@@ -1971,7 +1977,8 @@ impl<B: PrimBackend + TrainBackend> ZipformerDecoder<B> {
             let (h_seq, _, _) = lstm_forward(&y_in_emb, &h0, &c0, &w_ih, &w_hh, Some(&bias))?;
             let proj = l.proj.forward(&h_seq, qat_ops)?;
             let gate = l.gate.var().reshape([1, 1, 1])?;
-            out = out.add(&proj.mul(&gate)?)?;
+            let delta = proj.mul(&gate)?.to_dtype(out.dtype())?;
+            out = out.add(&delta)?;
         }
         Ok(out)
     }
@@ -2312,7 +2319,12 @@ impl<B: PrimBackend + TrainBackend> ZipformerV9aModel<B> {
         let full = if pieces.len() == 1 {
             pieces.remove(0)
         } else {
-            let refs: Vec<&Variable<B>> = pieces.iter().collect();
+            let dt = pieces[0].dtype();
+            let aligned: Vec<Variable<B>> = pieces
+                .into_iter()
+                .map(|p| p.to_dtype(dt))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let refs: Vec<&Variable<B>> = aligned.iter().collect();
             Variable::cat(&refs, 2)?
         };
         self.downsample_output.forward(&full)
@@ -3229,7 +3241,10 @@ pub fn train_zipformer_mmap<B: PrimBackend + TrainBackend>(
 /// # Errors
 /// Propagates kernel, autograd, checkpoint, or `SonaAsrEngine` verification errors.
 pub fn run_zipformer_smoke_test() -> Result<(f32, f32, usize)> {
-    fn run_on<B: PrimBackend + TrainBackend>(dev: &Device<B>) -> Result<(f32, f32, usize)> {
+    fn run_on<B: PrimBackend + TrainBackend>(
+        dev: &Device<B>,
+        bf16: bool,
+    ) -> Result<(f32, f32, usize)> {
         let cfg = ZipformerV9aConfig::tiny_smoke();
         let samples = [
             AsrSample {
@@ -3282,7 +3297,7 @@ pub fn run_zipformer_smoke_test() -> Result<(f32, f32, usize)> {
             ctc_cfg,
             0.3,
             2,
-            false,
+            bf16,
             Some(7),
             None,
             8,
@@ -3312,7 +3327,7 @@ pub fn run_zipformer_smoke_test() -> Result<(f32, f32, usize)> {
             ctc_cfg,
             0.3,
             2,
-            false,
+            bf16,
             None,
             None,
             0,
@@ -3333,12 +3348,18 @@ pub fn run_zipformer_smoke_test() -> Result<(f32, f32, usize)> {
     }
 
     let cpu_dev = Device::new(Arc::new(CpuContext::new()))?;
-    let res = run_on(&cpu_dev)?;
+    let res = run_on(&cpu_dev, false)?;
 
     #[cfg(all(target_os = "macos", not(feature = "cuda")))]
     {
         let metal_dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
-        let _ = run_on(&metal_dev)?;
+        let _ = run_on(&metal_dev, true)?;
+    }
+
+    #[cfg(feature = "cuda")]
+    {
+        let cuda_dev = Device::new(Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?))?;
+        let _ = run_on(&cuda_dev, true)?;
     }
 
     Ok(res)
