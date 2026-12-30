@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/*"]
-exclude = ["training/chotu-tts-train"]
+members = ["models/*/core"]
+exclude = ["models/*/train"]
 resolver = "3"
 
 [workspace.package]

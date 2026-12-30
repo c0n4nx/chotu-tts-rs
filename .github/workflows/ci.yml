@@ -20,17 +20,24 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: cargo clippy --target wasm32-unknown-unknown -p chotu-tts-core --features wasm -- -D warnings
+      - run: cargo clippy --target wasm32-unknown-unknown -p sona-asr-core --features wasm -- -D warnings
       - run: |
           RUSTFLAGS="-C target-feature=+simd128 -C panic=abort -C opt-level=s" \
-            cargo build --release --target wasm32-unknown-unknown -p chotu-tts-core --features wasm
+            cargo build --release --target wasm32-unknown-unknown -p chotu-tts-core -p sona-asr-core --features wasm
 
   web:
-    name: Web SDK (TypeScript + Bun)
+    name: Web SDKs (TypeScript + Bun)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-      - working-directory: packages/chotu-tts-web
+      - working-directory: models/chotu-tts/web
+        run: |
+          bun install
+          bun run typecheck
+          bun test
+          bun run build
+      - working-directory: models/sona-asr/web
         run: |
           bun install
           bun run typecheck

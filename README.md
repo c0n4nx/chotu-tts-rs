@@ -24,15 +24,36 @@ Shipping a `< 1 MB` TTS model in the browser via generic `onnxruntime-web` still
 
 ---
 
+## Models in This Repository
+
+This repository serves as a unified hub for ultra-compact (`< 1 MB` to `< 10 MB`), `#![forbid(unsafe_code)]`, zero-dependency pure-Rust (`wasm32 + simd128` + native) speech & edge ML models and their `tensa` GPU trainers:
+
+| Model | Task | Weights Size | WASM Engine (`simd128`) | Speed (Browser) | Directory |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **`chotu-tts`** | Bilingual (`zh-Hans + en`) streaming TTS | **`909 KB`** (`.ctts` INT8) | **`63.6 KB`** (`~27 KB` gz) | **`40–45× RT`** (`<10 ms` TTFA) | [`models/chotu-tts/`](./models/chotu-tts/) |
+| **`sona-asr`** | Bilingual (`zh-Hans + en`) streaming ASR | **`3.6 MiB`** (TZF8 VQ/RVQ) / **`8.4 MiB`** (TZF7 INT4) | **`167 KB`** (`68.8 KB` gz) | **`3.3–5.0× RT`** | [`models/sona-asr/`](./models/sona-asr/) |
+
+---
+
 ## Repository Layout
 
 ```text
 chotu-tts-rs/
-├── crates/chotu-tts-core/      # Zero-dep pure-Rust streaming inference engine (native + 64 KB wasm32+simd128)
-├── packages/chotu-tts-web/     # TypeScript browser SDK (ChotuTTS, BilingualG2P, Web Audio limiter, WAV export)
-├── demo/                       # Zero-backend static web demo (powers the Hugging Face Space)
-├── python/                     # Bilingual G2P frontend, .pt -> .ctts exporter, and standalone ONNX runner
-└── training/                   # Full v13_s2_clean training & voice fine-tuning recipe on tyrchen/tensa
+├── Cargo.toml                  # Root Rust workspace: members = ["models/*/core"], exclude = ["models/*/train"]
+├── Makefile                    # Unified build & test entrypoints (make check / check-chotu / check-sona)
+├── models/
+│   ├── chotu-tts/              # Sub-1 MB bilingual streaming TTS
+│   │   ├── core/               # crate: chotu-tts-core (native + 64 KB wasm32+simd128)
+│   │   ├── web/                # npm:   chotu-tts-web
+│   │   ├── train/              # crate: chotu-tts-train (standalone tensa GPU workspace)
+│   │   └── python/             # G2P frontend, .pt -> .ctts exporter, lexicon packer, training helpers
+│   └── sona-asr/               # < 4 MiB / < 8.5 MiB bilingual streaming Zapformer v10 + TDT ASR
+│       ├── core/               # crate: sona-asr-core (native + 69 KB gz wasm32+simd128)
+│       ├── web/                # npm:   sona-asr-web
+│       ├── train/              # crate: sona-asr-train (standalone tensa 0.18 GPU workspace)
+│       ├── python/             # PyTorch Zapformer + TDT/CTC + 4D-VQ QAT + TZF7/TZF8 exporter
+│       └── recipes/            # nano_8m (TZF7), micro_vq_4m / micro_rvq_4m (TZF8), colt specs
+└── demo/                       # Zero-backend static web demo (powers GitHub Pages & HF Space)
 ```
 
 ---
@@ -93,14 +114,14 @@ make demo
 
 ```bash
 uv run --with torch --with numpy \
-  python3 python/export_ctts_bin.py \
+  python3 models/chotu-tts/python/export_ctts_bin.py \
     --ckpt chotu_v03_bilingual_v13_s2_clean.pt \
     --out chotu_v0_3_stream_i8.ctts
 ```
 
 ### 5. Training & Custom Voices
 
-GPU training (Apple Silicon Metal & NVIDIA CUDA) lives in the standalone Rust trainer [`training/chotu-tts-train/`](./training/chotu-tts-train/), powered by [`tensa`](https://crates.io/crates/tensa) (`tensa-audio-train` for differentiable Multi-Resolution STFT / Log-Mel losses). See [`training/README.md`](./training/README.md) for the exact `v13_s2_clean` recipe (frozen upstream vocoder + native `dur_head` pause calibration) and public 14.7 h dataset links.
+GPU training (Apple Silicon Metal & NVIDIA CUDA) lives in each model's standalone Rust trainer — [`models/chotu-tts/train/`](./models/chotu-tts/train/) and [`models/sona-asr/train/`](./models/sona-asr/train/) — powered by [`tensa`](https://crates.io/crates/tensa) (`tensa-audio-train`). See [`models/chotu-tts/README.md`](./models/chotu-tts/README.md) and [`models/sona-asr/README.md`](./models/sona-asr/README.md) for full recipes and dataset links.
 
 ---
 

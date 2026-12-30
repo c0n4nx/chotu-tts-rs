@@ -1,0 +1,63 @@
+[workspace]
+
+[package]
+name = "sona-asr-train"
+description = "Pure-Rust GPU Zapformer v10 + TDT + CTC + 4D-VQ QAT ASR trainer powered by tensa (Metal & CUDA)"
+version = "0.1.2"
+authors = ["Tyr Chen <tyr.chen@gmail.com>"]
+edition = "2024"
+rust-version = "1.88"
+license-file = "../../../LICENSE"
+repository = "https://github.com/tyrchen/chotu-tts-rs"
+publish = false
+
+[[bin]]
+name = "sona-asr-train"
+path = "src/main.rs"
+
+[features]
+default = []
+cuda = [
+    "tensa-ops/cuda",
+    "tensa-tensor/cuda",
+    "tensa-autograd/cuda",
+    "tensa-nn/cuda",
+    "tensa-optim/cuda",
+    "tensa-audio-train/cuda",
+    "dep:tensa-cuda",
+]
+
+[dependencies]
+sona-asr-core = { path = "../core" }
+clap = { version = "4.6.10", features = ["derive", "env"] }
+hound = "3.5.1"
+rand = "0.9"
+safetensors = "0.8.0"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+tensa-audio-train = "0.18.0"
+tensa-autograd = "0.18.0"
+tensa-core = "0.18.0"
+tensa-cpu = "0.18.0"
+tensa-nn = "0.18.0"
+tensa-ops = "0.18.0"
+tensa-optim = "0.18.0"
+tensa-tensor = "0.18.0"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal = "0.18.0"
+
+[dependencies.tensa-cuda]
+version = "0.18.0"
+optional = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }

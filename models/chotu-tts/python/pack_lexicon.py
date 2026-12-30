@@ -113,7 +113,7 @@ def decode_clex(data: bytes) -> dict[str, str]:
 
 
 def main() -> None:
-    root = pathlib.Path(__file__).resolve().parent.parent
+    root = pathlib.Path(__file__).resolve().parents[3]
     src = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else root / "demo/data/en_lexicon.json"
     dst = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else root / "demo/data/en_lexicon.clex"
 

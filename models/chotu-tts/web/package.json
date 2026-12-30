@@ -1,0 +1,59 @@
+{
+  "name": "chotu-tts-web",
+  "version": "0.1.2",
+  "description": "Sub-1MB zero-backend Chinese + English streaming neural TTS for browsers powered by a 64 KB pure-Rust wasm32+simd128 engine",
+  "type": "module",
+  "license": "SEE LICENSE IN LICENSE",
+  "author": "Tyr Chen <tyr.chen@gmail.com>",
+  "homepage": "https://tyrchen.github.io/chotu-tts-rs/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tyrchen/chotu-tts-rs.git",
+    "directory": "models/chotu-tts/web"
+  },
+  "keywords": [
+    "tts",
+    "text-to-speech",
+    "wasm",
+    "simd",
+    "rust",
+    "chinese",
+    "mandarin",
+    "bilingual",
+    "streaming",
+    "web-audio",
+    "chotu-tts"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./wasm": "./wasm/chotu_tts_core.js",
+    "./wasm/chotu_tts_core_bg.wasm": "./wasm/chotu_tts_core_bg.wasm"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "wasm",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "bun build src/index.ts --outdir dist --target browser --format esm --external pinyin-pro --external ../wasm/chotu_tts_core.js && tsc --emitDeclarationOnly",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "dependencies": {
+    "pinyin-pro": "^3.26.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.0",
+    "typescript": "^5.8.0"
+  }
+}

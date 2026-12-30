@@ -7,7 +7,7 @@ version = "0.1.2"
 authors = ["Tyr Chen <tyr.chen@gmail.com>"]
 edition = "2024"
 rust-version = "1.88"
-license-file = "../../LICENSE"
+license-file = "../../../LICENSE"
 repository = "https://github.com/tyrchen/chotu-tts-rs"
 publish = false
 

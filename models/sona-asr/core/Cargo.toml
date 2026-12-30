@@ -1,16 +1,16 @@
 [package]
-name = "chotu-tts-core"
-description = "Zero-bloat, zero-libm pure-Rust wasm32+simd128 streaming inference engine for Chotu-TTS v0.3 (~64 KB WASM)"
+name = "sona-asr-core"
+description = "Zero-bloat, zero-libm pure-Rust wasm32+simd128 streaming bilingual Zapformer v10 + TDT ASR engine"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
 license-file.workspace = true
-readme = "../../README.md"
+readme = "../README.md"
 repository.workspace = true
 homepage.workspace = true
-documentation = "https://docs.rs/chotu-tts-core"
+documentation = "https://docs.rs/sona-asr-core"
 rust-version.workspace = true
-keywords.workspace = true
+keywords = ["asr", "speech-recognition", "wasm", "simd", "zapformer"]
 categories.workspace = true
 
 [lib]

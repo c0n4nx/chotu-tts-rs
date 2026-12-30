@@ -19,10 +19,10 @@ jobs:
       - name: Verify tag matches package.json version
         run: |
           TAG_VER="${GITHUB_REF_NAME#v}"
-          PKG_VER=$(node -p "require('./packages/chotu-tts-web/package.json').version")
+          PKG_VER=$(node -p "require('./models/chotu-tts/web/package.json').version")
           echo "Tag version: ${TAG_VER} | package.json version: ${PKG_VER}"
           if [ "${TAG_VER}" != "${PKG_VER}" ]; then
-            echo "::error::Tag version (${TAG_VER}) does not match packages/chotu-tts-web/package.json (${PKG_VER})"
+            echo "::error::Tag version (${TAG_VER}) does not match models/chotu-tts/web/package.json (${PKG_VER})"
             exit 1
           fi
 
@@ -61,10 +61,10 @@ jobs:
           make build-wasm
 
       - name: Build, test, and inspect chotu-tts-web npm package
-        working-directory: packages/chotu-tts-web
+        working-directory: models/chotu-tts/web
         run: |
-          cp ../../LICENSE ./LICENSE
-          cp ../../NOTICE ./NOTICE
+          cp ../../../LICENSE ./LICENSE
+          cp ../../../NOTICE ./NOTICE
           bun install
           bun run typecheck
           bun test
@@ -72,7 +72,7 @@ jobs:
           npm pack --dry-run
 
       - name: Publish chotu-tts-web to npm (OIDC Trusted Publishing or NPM_TOKEN)
-        working-directory: packages/chotu-tts-web
+        working-directory: models/chotu-tts/web
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
@@ -90,7 +90,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${GITHUB_REF_NAME}" \
-            packages/chotu-tts-web/wasm/chotu_tts_core_bg.wasm \
-            packages/chotu-tts-web/wasm/chotu_tts_core.js \
+            models/chotu-tts/web/wasm/chotu_tts_core_bg.wasm \
+            models/chotu-tts/web/wasm/chotu_tts_core.js \
             --title "chotu-tts-rs ${GITHUB_REF_NAME}" \
             --generate-notes

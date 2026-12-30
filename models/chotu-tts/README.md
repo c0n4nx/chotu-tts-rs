@@ -21,16 +21,16 @@ All synthetic public training data (6,582 clips, 14.71 hours, 10 speakers: 8 ori
 
 ## Reproducing `v13_s2_clean` with `chotu-tts-train`
 
-The standalone Rust GPU trainer lives in [`training/chotu-tts-train/`](./chotu-tts-train/) (excluded from the zero-dependency root WASM workspace, reusing `tensa-audio-train` for differentiable Multi-Resolution STFT / Log-Mel losses and GPU acceleration):
+The standalone Rust GPU trainer lives in [`models/chotu-tts/train/`](./train/) (excluded from the zero-dependency root WASM workspace, reusing `tensa-audio-train` for differentiable Multi-Resolution STFT / Log-Mel losses and GPU acceleration):
 
 1. Build the GPU trainer binary directly inside this repository:
 
    ```bash
    # Apple Silicon (Metal)
-   cargo build --release --manifest-path training/chotu-tts-train/Cargo.toml
+   cargo build --release --manifest-path models/chotu-tts/train/Cargo.toml
 
    # NVIDIA GPU (CUDA)
-   cargo build --release --manifest-path training/chotu-tts-train/Cargo.toml --features cuda
+   cargo build --release --manifest-path models/chotu-tts/train/Cargo.toml --features cuda
    ```
 
 2. Download the public Lance dataset and warm-start weights:
@@ -43,17 +43,17 @@ The standalone Rust GPU trainer lives in [`training/chotu-tts-train/`](./chotu-t
 
    ```bash
    CHOTU_REPO=/path/to/chotu-tts \
-   CHOTU_BIN=./training/chotu-tts-train/target/release/chotu-tts-train \
+   CHOTU_BIN=./models/chotu-tts/train/target/release/chotu-tts-train \
    DATA_DIR=./chotu_v03_bilingual_lance \
    uv run --with torch --with lance --with soundfile --with numpy --with onnx --with onnxruntime \
-     python3 training/run_v13_recipe.py
+     python3 models/chotu-tts/python/run_v13_recipe.py
    ```
 
 4. Convert the resulting `.pt` checkpoint into the `909 KB` `.ctts` binary for our `64 KB` pure-Rust WASM engine:
 
    ```bash
    uv run --with torch --with numpy \
-     python3 python/export_ctts_bin.py \
+     python3 models/chotu-tts/python/export_ctts_bin.py \
        --ckpt ./v13_out/export_v13_s2_clean_10spk/chotu_v03_bilingual_v13_s2_clean.pt \
        --out ./chotu_v0_3_stream_i8.ctts
    ```
