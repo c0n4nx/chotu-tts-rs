@@ -1149,9 +1149,16 @@ fn run_training_step<B: PrimBackend + TrainBackend>(
     let (offsets_t, dp_idx_t, s_eff) = if let Some((offs, dp_idx, se)) = pruned {
         let ot = Tensor::from_slice_i32(dev, &offs, [batch.batch_size, max_t_out])?;
         let dt = Tensor::from_slice_i32(dev, &dp_idx, [batch.batch_size * max_t_out * se])?;
-        (Some(ot), Some(dt), se)
+        (ot, Some(dt), se)
     } else {
-        (None, None, batch.max_u + 1)
+        // Explicit I32 zero offsets avoids `tensa-autograd 0.20.1` FusedLinearTdtLossFn allocating
+        // a default U32 offset buffer that fails `Tensor::contiguous()` when chunk_batch < B.
+        let ot = Tensor::from_slice_i32(
+            dev,
+            &vec![0i32; batch.batch_size * max_t_out],
+            [batch.batch_size, max_t_out],
+        )?;
+        (ot, None, batch.max_u + 1)
     };
 
     let (total_loss_var, tdt_loss_var, ctc_loss_var, enc_kd_var) = {
@@ -1178,7 +1185,7 @@ fn run_training_step<B: PrimBackend + TrainBackend>(
             &targets_t,
             &enc_lens_t,
             &tgt_lens_t,
-            offsets_t.as_ref(),
+            Some(&offsets_t),
             tdt_cfg,
             tdt_chunk,
         )?;

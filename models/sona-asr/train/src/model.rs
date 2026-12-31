@@ -863,6 +863,59 @@ impl<B: PrimBackend> ZapEmbed<B> {
     }
 }
 
+/// Exact zero-im2col 7x7 depthwise Conv2d (`stride=1, padding=3, groups=C`) on `[B, C, T, F]`
+/// lowered into 7 frequency-shifted calls to fused channels-last [`FusedDepthwiseConv1dFn`]
+/// along `T`, returning channels-last `[B, T, F, C]` without allocating multi-GB `im2col_3d`
+/// buffers.
+pub(crate) fn depthwise_conv2d_7x7_fused<B: PrimBackend + TrainBackend>(
+    x_bctf: &Variable<B>,
+    dw_w: &Variable<B>,
+    dw_b: Option<&Variable<B>>,
+    sb_ops: &Arc<SharedSeqBlockOps<B>>,
+) -> Result<Variable<B>> {
+    let dims = x_bctf.dims();
+    let (b, c, tc, freq) = (dims[0], dims[1], dims[2], dims[3]);
+    let x_bftc = x_bctf.permute(&[0, 3, 2, 1])?; // [B, F, tc, C]
+    let mut acc_btc: Option<Variable<B>> = None;
+    for kf in 0..7usize {
+        let df = kf as isize - 3;
+        let x_shifted = if df == 0 {
+            x_bftc.clone()
+        } else if df < 0 {
+            let pad_l = (-df) as usize;
+            let pad = Variable::constant(
+                init::zeros(x_bctf.device(), [b, pad_l, tc, c])?.to_dtype(x_bftc.dtype())?,
+            );
+            let body = x_bftc.narrow(1, 0, freq - pad_l)?;
+            Variable::cat(&[&pad, &body], 1)?
+        } else {
+            let pad_r = df as usize;
+            let pad = Variable::constant(
+                init::zeros(x_bctf.device(), [b, pad_r, tc, c])?.to_dtype(x_bftc.dtype())?,
+            );
+            let body = x_bftc.narrow(1, pad_r, freq - pad_r)?;
+            Variable::cat(&[&body, &pad], 1)?
+        };
+        let x_btc = x_shifted.reshape([b * freq, tc, c])?;
+        let w_ck = dw_w.narrow(3, kf, 1)?.reshape([c, 7])?;
+        let term = FusedDepthwiseConv1dFn::apply(
+            Arc::clone(sb_ops),
+            &x_btc,
+            &w_ck,
+            if kf == 3 { dw_b } else { None },
+            3,
+        )?;
+        acc_btc = Some(match acc_btc {
+            Some(prev) => prev.add(&term)?,
+            None => term,
+        });
+    }
+    Ok(acc_btc
+        .expect("7 frequency taps")
+        .reshape([b, freq, tc, c])?
+        .transpose(1, 2)?)
+}
+
 impl<B: PrimBackend + TrainBackend> ZapEmbed<B> {
     /// `[B, T, 80] -> [B, (T - 7) / 2, d0]`.
     fn forward(
@@ -889,9 +942,14 @@ impl<B: PrimBackend + TrainBackend> ZapEmbed<B> {
         let x_res = swash(&self.conv5.forward(&x)?, sb_ops)?; // [B, c2, tc, 19]
         let tc = x_res.dims()[2];
 
+        let dw_w = self.dw.weight.var(); // [c2, 1, 7, 7]
         let dw_b = self.dw.bias.as_ref().map(Parameter::var);
-        let y = conv2d(&x_res, &self.dw.weight.var(), dw_b.as_ref(), self.dw.cfg)?;
-        let y_tfc = y.permute(&[0, 2, 3, 1])?; // [B, tc, 19, c2]
+        let y_tfc = if let Some(ops) = sb_ops {
+            depthwise_conv2d_7x7_fused(&x_res, &dw_w, dw_b.as_ref(), ops)?
+        } else {
+            let y = conv2d(&x_res, &dw_w, dw_b.as_ref(), self.dw.cfg)?;
+            y.permute(&[0, 2, 3, 1])?
+        };
         let h = swash(&self.pw1.forward(&y_tfc, qat_ops)?, sb_ops)?;
         let z_tfc = self
             .pw2

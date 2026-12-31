@@ -25,7 +25,7 @@ use tensa_audio_train::{
     FusedLinearTdtLossFn, FusedSwooshFn, RealMicAugConfig, Result, SeqLossReduction, SwooshMode,
     TdtLossConfig, real_mic_augment_fbank,
 };
-use tensa_autograd::{Conv1dConfig, Conv2dConfig, Variable, conv1d, conv2d, lstm_forward};
+use tensa_autograd::{Conv2dConfig, Variable};
 use tensa_core::amp::{AutocastGuard, AutocastPolicy, bump_autocast_epoch};
 use tensa_cpu::CpuContext;
 use tensa_nn::{Conv2d, Linear, Module, Parameter, init, join_prefix};
@@ -42,7 +42,7 @@ use crate::{
         ExportFormat, ExportReport, TzfExportOptions, default_vocab_pieces, encode_vq4d_tensor,
         verify_tzf_reload,
     },
-    model::{QatLinear, QatMatrix, QatSpec, VqCodebookPair},
+    model::{QatLinear, QatMatrix, QatSpec, VqCodebookPair, depthwise_conv2d_7x7_fused},
     train::{
         AsrBatch, AsrSample, FbankMmapDataset, TeacherEncCache, TrainReport,
         build_pruned_tdt_offsets, collate_batch, compute_enc_kd_loss, emit_colt_metric, lr_scale,
@@ -712,8 +712,8 @@ impl<B: PrimBackend + TrainBackend> ZipEmbed<B> {
         let tc = x_res.dims()[2];
 
         let dw_b = self.dw.bias.as_ref().map(Parameter::var);
-        let y = conv2d(&x_res, &self.dw.weight.var(), dw_b.as_ref(), self.dw.cfg)?;
-        let y_tfc = y.permute(&[0, 2, 3, 1])?;
+        let y_tfc =
+            depthwise_conv2d_7x7_fused(&x_res, &self.dw.weight.var(), dw_b.as_ref(), sb_ops)?;
         let h = FusedSwooshFn::apply(
             Arc::clone(sb_ops),
             &self.pw1.forward(&y_tfc, qat_ops)?,
@@ -818,12 +818,13 @@ impl<B: PrimBackend> ZipRelPosAttnWeights<B> {
 }
 
 impl<B: PrimBackend + TrainBackend> ZipRelPosAttnWeights<B> {
-    /// Computes shared Zipformer v9a attention weights `[B, H, T, T]` from `[B, T, D]`.
+    /// Computes shared Zipformer v9a attention weights `[B, H, T, T]` from `[B, T, D]` using
+    /// exact zero-scatter relative skewing (`narrow` + `reshape` + `narrow`, zero `index_select`
+    /// / `ScatterAdd` in backward).
     fn forward(
         &self,
         x: &Variable<B>,
         pos_emb: &Variable<B>,
-        lag_idx: &Tensor<B>,
         attn_mask: Option<&Variable<B>>,
         qat_ops: Option<&Arc<SharedQatOps<B>>>,
     ) -> Result<Variable<B>> {
@@ -852,8 +853,19 @@ impl<B: PrimBackend + TrainBackend> ZipRelPosAttnWeights<B> {
             .forward(pos_emb, qat_ops)?
             .reshape([1, n_lags, h, pd])?
             .permute(&[0, 2, 3, 1])?; // [1, H, pd, n_lags]
-        let pos_all = p.matmul(&pos)?.reshape([b * h, t * n_lags])?;
-        let pos_scores = pos_all.index_select(1, lag_idx)?.reshape([b, h, t, t])?;
+        // `pos_scores[i, j] = pos_all[i, (t - 1) - i + j]`:
+        // flat offset = (t - 1) + i * (2*t - 2) + j, extracted via pure view/narrow with zero scatter.
+        let pos_all = p.matmul(&pos)?; // [B, H, T, 2T - 1]
+        let pos_scores = if t <= 1 {
+            pos_all.reshape([b, h, t, t])?
+        } else {
+            let stride = 2 * t - 2;
+            pos_all
+                .reshape([b, h, t * n_lags])?
+                .narrow(2, t - 1, t * stride)?
+                .reshape([b, h, t, stride])?
+                .narrow(3, 0, t)?
+        };
 
         let mut scores = q.matmul_transposed(&k, false, true)?.add(&pos_scores)?;
         if let Some(m) = attn_mask {
@@ -1548,7 +1560,6 @@ impl<B: PrimBackend + TrainBackend> ZipformerV9aLayer<B> {
         &self,
         src: &Variable<B>,
         pos_emb: &Variable<B>,
-        lag_idx: &Tensor<B>,
         attn_mask: Option<&Variable<B>>,
         chunk_s: usize,
         sb_ops: &Arc<SharedSeqBlockOps<B>>,
@@ -1557,7 +1568,7 @@ impl<B: PrimBackend + TrainBackend> ZipformerV9aLayer<B> {
         let orig = src;
         let aw = self
             .self_attn_weights
-            .forward(src, pos_emb, lag_idx, attn_mask, qat_ops)?;
+            .forward(src, pos_emb, attn_mask, qat_ops)?;
         let mut h = src.add(&self.ff1.forward(src, sb_ops, qat_ops)?)?;
         let aw0 = aw.narrow(1, 0, 1)?;
         h = h.add(&self.nonlin_attn.forward(&h, &aw0, qat_ops)?)?;
@@ -1709,16 +1720,6 @@ impl<B: PrimBackend + TrainBackend> ZipformerV9aStack<B> {
             [n_lags, self.pos_dim],
         )?);
 
-        // `pos_scores[i, j] = pos_all[i, (t - 1) + j - i]` (exact match to zipformer_v9a.py as_strided)
-        let mut lag_host = Vec::with_capacity(t * t);
-        for i in 0..t {
-            let base = i * n_lags + (t - 1 - i);
-            for j in 0..t {
-                lag_host.push((base + j) as i32);
-            }
-        }
-        let lag_idx = Tensor::from_slice_i32(dev, &lag_host, [t * t])?;
-
         let chunk_s = if chunk_size > 0 {
             (chunk_size / self.ds).max(1)
         } else {
@@ -1750,15 +1751,7 @@ impl<B: PrimBackend + TrainBackend> ZipformerV9aStack<B> {
         };
 
         for lyr in &self.layers {
-            h = lyr.forward(
-                &h,
-                &pos_emb,
-                &lag_idx,
-                attn_mask.as_ref(),
-                chunk_s,
-                sb_ops,
-                qat_ops,
-            )?;
+            h = lyr.forward(&h, &pos_emb, attn_mask.as_ref(), chunk_s, sb_ops, qat_ops)?;
         }
 
         if let Some(ref oc) = self.out_combiner {
@@ -1945,20 +1938,27 @@ impl<B: PrimBackend + TrainBackend> ZipformerDecoder<B> {
             .reshape([b, seq_len, self.dec_dim])?;
 
         let mut out = if let Some(ref cw) = self.conv_w {
-            let x_bdt = emb.transpose(1, 2)?;
-            conv1d(
-                &x_bdt,
-                &cw.var(),
-                None,
-                Conv1dConfig {
-                    stride: 1,
-                    padding: 0,
-                    dilation: 1,
-                    groups: self.dec_dim / 4,
-                },
-            )?
-            .relu()?
-            .transpose(1, 2)?
+            // Exact grouped Conv1d (groups = dec_dim / 4, kernel = context_size) via small batched
+            // `[B, G, U+1, 4] @ [1, G, 4, 4]^T` taps — avoids `im2col_3d`/`col2im_3d` overhead.
+            let g = self.dec_dim / 4;
+            let cw_v = cw.var(); // [dec_dim, 4, K]
+            let mut acc: Option<Variable<B>> = None;
+            for k in 0..self.context_size {
+                let x_k = emb
+                    .narrow(1, k, u_plus_1)?
+                    .reshape([b, u_plus_1, g, 4])?
+                    .transpose(1, 2)?; // [B, G, U+1, 4]
+                let w_k = cw_v.narrow(2, k, 1)?.reshape([1, g, 4, 4])?;
+                let term = x_k.matmul_transposed(&w_k, false, true)?;
+                acc = Some(match acc {
+                    Some(prev) => prev.add(&term)?,
+                    None => term,
+                });
+            }
+            acc.expect("context_size >= 2")
+                .transpose(1, 2)?
+                .reshape([b, u_plus_1, self.dec_dim])?
+                .relu()?
         } else {
             emb.clone()
         };
@@ -1969,12 +1969,27 @@ impl<B: PrimBackend + TrainBackend> ZipformerDecoder<B> {
                 .narrow(1, self.context_size - 1, u_plus_1)?
                 .to_dtype(tensa_core::DType::F32)?;
             let dev = padded_targets.device();
-            let h0 = Variable::constant(init::zeros(dev, [b, l.hidden])?);
-            let c0 = Variable::constant(init::zeros(dev, [b, l.hidden])?);
             let w_ih = l.w_ih.effective_weight(qat_ops)?;
             let w_hh = l.w_hh.effective_weight(qat_ops)?;
             let bias = l.b_ih.var().add(&l.b_hh.var())?;
-            let (h_seq, _, _) = lstm_forward(&y_in_emb, &h0, &c0, &w_ih, &w_hh, Some(&bias))?;
+            // Pre-project input gates across all U+1 steps in ONE single GEMM.
+            let x_gates = y_in_emb.linear(&w_ih, Some(&bias))?; // [B, U+1, 4*H]
+            let mut h = Variable::constant(init::zeros(dev, [b, l.hidden])?);
+            let mut c = Variable::constant(init::zeros(dev, [b, l.hidden])?);
+            let mut outs = Vec::with_capacity(u_plus_1);
+            for t in 0..u_plus_1 {
+                let x_gt = x_gates.narrow(1, t, 1)?.squeeze(Some(1))?;
+                let gates = x_gt.add(&h.linear(&w_hh, None)?)?;
+                let i_g = gates.narrow(-1, 0, l.hidden)?.sigmoid()?;
+                let f_g = gates.narrow(-1, l.hidden, l.hidden)?.sigmoid()?;
+                let g_g = gates.narrow(-1, 2 * l.hidden, l.hidden)?.tanh()?;
+                let o_g = gates.narrow(-1, 3 * l.hidden, l.hidden)?.sigmoid()?;
+                c = f_g.mul(&c)?.add(&i_g.mul(&g_g)?)?;
+                h = o_g.mul(&c.tanh()?)?;
+                outs.push(h.unsqueeze(1)?);
+            }
+            let refs: Vec<&Variable<B>> = outs.iter().collect();
+            let h_seq = Variable::cat(&refs, 1)?;
             let proj = l.proj.forward(&h_seq, qat_ops)?;
             let gate = l.gate.var().reshape([1, 1, 1])?;
             let delta = proj.mul(&gate)?.to_dtype(out.dtype())?;
@@ -2737,9 +2752,16 @@ fn run_zip_training_step<B: PrimBackend + TrainBackend>(
     let (offsets_t, dp_idx_t, s_eff) = if let Some((offs, dp_idx, se)) = pruned {
         let ot = Tensor::from_slice_i32(dev, &offs, [batch.batch_size, max_t_out])?;
         let dt = Tensor::from_slice_i32(dev, &dp_idx, [batch.batch_size * max_t_out * se])?;
-        (Some(ot), Some(dt), se)
+        (ot, Some(dt), se)
     } else {
-        (None, None, batch.max_u + 1)
+        // Explicit I32 zero offsets avoids `tensa-autograd 0.20.1` FusedLinearTdtLossFn allocating
+        // a default U32 offset buffer that fails `Tensor::contiguous()` when chunk_batch < B.
+        let ot = Tensor::from_slice_i32(
+            dev,
+            &vec![0i32; batch.batch_size * max_t_out],
+            [batch.batch_size, max_t_out],
+        )?;
+        (ot, None, batch.max_u + 1)
     };
 
     let (total_loss_var, tdt_loss_var, ctc_loss_var, enc_kd_var) = {
@@ -2765,7 +2787,7 @@ fn run_zip_training_step<B: PrimBackend + TrainBackend>(
             &targets_t,
             &enc_lens_t,
             &tgt_lens_t,
-            offsets_t.as_ref(),
+            Some(&offsets_t),
             tdt_cfg,
             tdt_chunk,
         )?;
