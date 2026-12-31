@@ -10,6 +10,7 @@
 pub mod config;
 pub mod export;
 pub mod model;
+pub mod prune;
 pub mod train;
 pub mod zipformer;
 
@@ -25,6 +26,7 @@ pub use model::{
     QatSpec, VqCodebookPair, ZapformerForwardOutput, ZapformerJointOutput, ZapformerModel,
     classify_tensor_quant, kmeans_4d,
 };
+pub use prune::{OfficialPruneScheme, prune_official_tinyasr};
 pub use train::{
     AsrBatch, AsrSample, AsrVocab, FbankMmapDataset, SmokeTestReport, TeacherEncCache, TrainReport,
     apply_real_mic_augment, build_pruned_tdt_offsets, f16_to_f32, load_asr_checkpoint,

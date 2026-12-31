@@ -39,21 +39,14 @@ The standalone Rust GPU trainer lives in [`models/chotu-tts/train/`](./train/) (
    hf download mlpupil/chotu-v03-bilingual-lance --repo-type dataset --local-dir ./chotu_v03_bilingual_lance
    ```
 
-3. Run the end-to-end Stage 2 + native `dur_head` calibration + ONNX export orchestration script:
+3. Pack the browser English lexicon (`.clex` v1, pure Bun/TypeScript):
 
    ```bash
-   CHOTU_REPO=/path/to/chotu-tts \
-   CHOTU_BIN=./models/chotu-tts/train/target/release/chotu-tts-train \
-   DATA_DIR=./chotu_v03_bilingual_lance \
-   uv run --with torch --with lance --with soundfile --with numpy --with onnx --with onnxruntime \
-     python3 models/chotu-tts/python/run_v13_recipe.py
+   make pack-lexicon
    ```
 
-4. Convert the resulting `.pt` checkpoint into the `909 KB` `.ctts` binary for our `64 KB` pure-Rust WASM engine:
+4. Run the standalone pure-Rust GPU trainer:
 
    ```bash
-   uv run --with torch --with numpy \
-     python3 models/chotu-tts/python/export_ctts_bin.py \
-       --ckpt ./v13_out/export_v13_s2_clean_10spk/chotu_v03_bilingual_v13_s2_clean.pt \
-       --out ./chotu_v0_3_stream_i8.ctts
+   ./models/chotu-tts/train/target/release/chotu-tts-train --help
    ```

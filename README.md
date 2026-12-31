@@ -44,16 +44,14 @@ chotu-tts-rs/
 ├── models/
 │   ├── chotu-tts/              # Sub-1 MB bilingual streaming TTS
 │   │   ├── core/               # crate: chotu-tts-core (native + 64 KB wasm32+simd128)
-│   │   ├── web/                # npm:   chotu-tts-web
-│   │   ├── train/              # crate: chotu-tts-train (standalone tensa GPU workspace)
-│   │   └── python/             # G2P frontend, .pt -> .ctts exporter, lexicon packer, training helpers
-│   └── tinyasr/               # < 4 MiB / < 8.5 MiB bilingual streaming Zapformer v10 + TDT ASR
-│       ├── core/               # crate: tinyasr-core (native + 69 KB gz wasm32+simd128)
+│   │   ├── web/                # npm:   chotu-tts-web (browser SDK + Bun lexicon packer)
+│   │   └── train/              # crate: chotu-tts-train (standalone tensa GPU workspace)
+│   └── tinyasr/                # Bilingual streaming Zipformer v9a & Zapformer v10 + TDT ASR
+│       ├── core/               # crate: tinyasr-core (native + wasm32+simd128)
 │       ├── web/                # npm:   tinyasr-web
-│       ├── train/              # crate: tinyasr-train (standalone tensa 0.18 GPU workspace)
-│       ├── python/             # PyTorch Zapformer + TDT/CTC + 4D-VQ QAT + TZF7/TZF8 exporter
-│       └── recipes/            # nano_8m (TZF7), micro_vq_4m / micro_rvq_4m (TZF8), colt specs
-└── demo/                       # Zero-backend static web demo (powers GitHub Pages & HF Space)
+│       ├── train/              # crate: tinyasr-train (standalone tensa GPU trainer & TZF8 pruner)
+│       └── recipes/            # JSON model architecture configs
+└── demo/                       # Zero-backend static web demo + Bun dev server (serve.ts)
 ```
 
 ---
@@ -110,18 +108,9 @@ make demo
 # Open http://127.0.0.1:8787
 ```
 
-### 4. Export Your Own Upstream `.pt` Checkpoint to `.ctts`
+### 4. Training & Custom Voices
 
-```bash
-uv run --with torch --with numpy \
-  python3 models/chotu-tts/python/export_ctts_bin.py \
-    --ckpt chotu_v03_bilingual_v13_s2_clean.pt \
-    --out chotu_v0_3_stream_i8.ctts
-```
-
-### 5. Training & Custom Voices
-
-GPU training (Apple Silicon Metal & NVIDIA CUDA) lives in each model's standalone Rust trainer — [`models/chotu-tts/train/`](./models/chotu-tts/train/) and [`models/tinyasr/train/`](./models/tinyasr/train/) — powered by [`tensa`](https://crates.io/crates/tensa) (`tensa-audio-train`). See [`models/chotu-tts/README.md`](./models/chotu-tts/README.md) and [`models/tinyasr/README.md`](./models/tinyasr/README.md) for full recipes and dataset links.
+GPU training (Apple Silicon Metal & NVIDIA CUDA) lives in each model's standalone pure-Rust trainer — [`models/chotu-tts/train/`](./models/chotu-tts/train/) and [`models/tinyasr/train/`](./models/tinyasr/train/) — powered by [`tensa`](https://crates.io/crates/tensa) (`tensa-audio-train`). See [`models/chotu-tts/README.md`](./models/chotu-tts/README.md) and [`models/tinyasr/README.md`](./models/tinyasr/README.md) for full recipes and dataset links.
 
 ---
 

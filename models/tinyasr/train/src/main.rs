@@ -9,11 +9,12 @@ use tensa_audio_train::{AudioTrainError, Result};
 use tensa_cpu::CpuContext;
 use tensa_tensor::Device;
 use tinyasr_train::{
-    AsrVocab, ExportFormat, QatMode, TeacherEncCache, TzfExportOptions, ZapformerModel,
-    ZapformerTrainConfig, ZipformerTrainConfig, ZipformerV9aConfig, ZipformerV9aModel,
-    export_model_to_tzf, export_zipformer_to_tzf, load_asr_checkpoint, load_fbank_mmap_dataset,
-    load_manifest_jsonl, load_zipformer_checkpoint, run_smoke_test, run_zipformer_smoke_test,
-    train_zapformer, train_zapformer_mmap, train_zipformer_mmap,
+    AsrVocab, ExportFormat, OfficialPruneScheme, QatMode, TeacherEncCache, TzfExportOptions,
+    ZapformerModel, ZapformerTrainConfig, ZipformerTrainConfig, ZipformerV9aConfig,
+    ZipformerV9aModel, export_model_to_tzf, export_zipformer_to_tzf, load_asr_checkpoint,
+    load_fbank_mmap_dataset, load_manifest_jsonl, load_zipformer_checkpoint,
+    prune_official_tinyasr, run_smoke_test, run_zipformer_smoke_test, train_zapformer,
+    train_zapformer_mmap, train_zipformer_mmap,
 };
 use tracing::info;
 
@@ -160,6 +161,23 @@ enum Command {
         /// 4D-VQ scaling group (`0` = per-row, else multiple of `4`).
         #[arg(long)]
         vq_group: Option<usize>,
+    },
+
+    /// Prunes & compresses an Official `TelegramMessenger/TinyASR` `zh` checkpoint directory
+    /// (`runtime_config.json`, `tokens.json`, `model.dequantized.safetensors`) to `TZF8`.
+    PruneOfficial {
+        /// Directory containing Official TinyASR `zh` checkpoint files.
+        #[arg(long)]
+        ckpt_dir: PathBuf,
+        /// Output `.tzf` archive path.
+        #[arg(long)]
+        out: PathBuf,
+        /// Compression scheme (`rvq3b`, `mixed23b`, `vq2b`, `int4g64`).
+        #[arg(long, value_enum, default_value_t = OfficialPruneScheme::Rvq3b)]
+        scheme: OfficialPruneScheme,
+        /// 4D K-Means iterations per quantized matrix.
+        #[arg(long, default_value_t = 12)]
+        kmeans_iters: usize,
     },
 }
 
@@ -603,6 +621,25 @@ fn run() -> Result<bool> {
                 vq = rep.num_vq_tensors,
                 verify_frames = rep.verify_frames,
                 "export and clean-room reload verification succeeded"
+            );
+            Ok(false)
+        }
+        Command::PruneOfficial {
+            ckpt_dir,
+            out,
+            scheme,
+            kmeans_iters,
+        } => {
+            let rep = prune_official_tinyasr(&ckpt_dir, &out, scheme, kmeans_iters)?;
+            info!(
+                out = %out.display(),
+                scheme = ?scheme,
+                total_bytes = rep.total_bytes,
+                fp32 = rep.num_fp32_tensors,
+                int = rep.num_int_tensors,
+                vq = rep.num_vq_tensors,
+                verify_frames = rep.verify_frames,
+                "Official TinyASR prune & TZF8 clean-room reload verification succeeded"
             );
             Ok(false)
         }

@@ -44,16 +44,14 @@ chotu-tts-rs/
 ├── models/
 │   ├── chotu-tts/              # < 1 MB 双语流式 TTS（完整闭环）
 │   │   ├── core/               # crate: chotu-tts-core（原生 75× RT + 64 KB wasm32+simd128）
-│   │   ├── web/                # npm:   chotu-tts-web
-│   │   ├── train/              # crate: chotu-tts-train（独立 tensa GPU workspace）
-│   │   └── python/             # G2P 前端、.pt -> .ctts 导出、词典打包、训练辅助脚本
-│   └── tinyasr/               # < 4 MiB / < 8.5 MiB 双语流式 Zapformer v10 + TDT ASR
-│       ├── core/               # crate: tinyasr-core（原生 + 69 KB gz wasm32+simd128）
+│   │   ├── web/                # npm:   chotu-tts-web（浏览器 SDK + Bun 词典打包工具）
+│   │   └── train/              # crate: chotu-tts-train（独立 tensa GPU workspace）
+│   └── tinyasr/                # 中英双语流式 Zipformer v9a / Zapformer v10 + TDT ASR
+│       ├── core/               # crate: tinyasr-core（原生 + wasm32+simd128）
 │       ├── web/                # npm:   tinyasr-web
-│       ├── train/              # crate: tinyasr-train（独立 tensa 0.18 GPU workspace）
-│       ├── python/             # PyTorch Zapformer + TDT/CTC + 4D-VQ QAT + TZF7/TZF8 导出
-│       └── recipes/            # nano_8m (TZF7)、micro_vq_4m / micro_rvq_4m (TZF8) 与 colt 清单
-└── demo/                       # 静态 Web 演示前端（同步驱动 GitHub Pages 与 HF Space）
+│       ├── train/              # crate: tinyasr-train（独立 tensa GPU 训练器与纯 Rust 裁剪压缩 CLI）
+│       └── recipes/            # JSON 模型架构配置
+└── demo/                       # 静态 Web 演示前端 + 纯 Bun 本地服务（serve.ts）
 ```
 
 ---
