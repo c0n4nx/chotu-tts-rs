@@ -1050,8 +1050,8 @@ def export_zipformer_clean_sd(model: ZipformerV9aModel) -> Tuple[Dict[str, Tenso
                 if isinstance(param_mod, VQ4DParam):
                     t_key = f"{m_name}.weight"
                     codebooks[t_key] = (
-                        param_mod.c1.detach().cpu().half(),
-                        param_mod.c2.detach().cpu().half() if param_mod.c2 is not None else None,
+                        param_mod.C1.detach().cpu().half(),
+                        param_mod.C2.detach().cpu().half() if param_mod.C2 is not None else None,
                     )
     sd: Dict[str, Tensor] = {}
     for name, mod in model.named_modules():
