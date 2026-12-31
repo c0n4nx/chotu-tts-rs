@@ -22,8 +22,7 @@ use serde::{Deserialize, Serialize};
 use sona_asr_core::{FBANK_BINS, TzfVersion, TzfWriter};
 use tensa_audio_train::{
     AudioTrainError, CtcLossConfig, FusedBiasNormFn, FusedCtcLossFn, FusedDepthwiseConv1dFn,
-    FusedLinearTdtLossFn, FusedSwooshFn, RealMicAugConfig, Result, SeqLossReduction, SwooshMode,
-    TdtLossConfig, real_mic_augment_fbank,
+    FusedLinearTdtLossFn, FusedSwooshFn, Result, SeqLossReduction, SwooshMode, TdtLossConfig,
 };
 use tensa_autograd::{Conv2dConfig, Variable};
 use tensa_core::amp::{AutocastGuard, AutocastPolicy, bump_autocast_epoch};
@@ -1932,19 +1931,35 @@ impl<B: PrimBackend + TrainBackend> ZipformerDecoder<B> {
         let (b, seq_len) = (padded_targets.dims()[0], padded_targets.dims()[1]);
         let u_plus_1 = seq_len + 1 - self.context_size;
         let emb_w = self.embedding.effective_weight(qat_ops)?;
-        let flat = padded_targets.reshape([b * seq_len])?;
-        let emb = emb_w
+        // Match Official TinyASR (`zipformer_v9a.py`) and `sona-asr-core/src/transducer.rs`:
+        // `y_in = [blank=0, y_0, ..., y_{U-1}]` is left-padded with `context_size - 1` ZERO vectors
+        // (NOT `emb[0]`) before the grouped Conv1d, while the LSTM consumes `y_in` directly.
+        let y_in = padded_targets
+            .narrow(1, self.context_size - 1, u_plus_1)?
+            .contiguous()?;
+        let flat = y_in.reshape([b * u_plus_1])?;
+        let y_in_emb = emb_w
             .index_select(0, &flat)?
-            .reshape([b, seq_len, self.dec_dim])?;
+            .reshape([b, u_plus_1, self.dec_dim])?;
 
         let mut out = if let Some(ref cw) = self.conv_w {
+            let pad_len = self.context_size - 1;
+            let emb_padded = if pad_len > 0 {
+                let dev = padded_targets.device();
+                let z_pad = Variable::constant(
+                    init::zeros(dev, [b, pad_len, self.dec_dim])?.to_dtype(y_in_emb.dtype())?,
+                );
+                Variable::cat(&[&z_pad, &y_in_emb], 1)?
+            } else {
+                y_in_emb.clone()
+            };
             // Exact grouped Conv1d (groups = dec_dim / 4, kernel = context_size) via small batched
             // `[B, G, U+1, 4] @ [1, G, 4, 4]^T` taps — avoids `im2col_3d`/`col2im_3d` overhead.
             let g = self.dec_dim / 4;
             let cw_v = cw.var(); // [dec_dim, 4, K]
             let mut acc: Option<Variable<B>> = None;
             for k in 0..self.context_size {
-                let x_k = emb
+                let x_k = emb_padded
                     .narrow(1, k, u_plus_1)?
                     .reshape([b, u_plus_1, g, 4])?
                     .transpose(1, 2)?; // [B, G, U+1, 4]
@@ -1960,20 +1975,18 @@ impl<B: PrimBackend + TrainBackend> ZipformerDecoder<B> {
                 .reshape([b, u_plus_1, self.dec_dim])?
                 .relu()?
         } else {
-            emb.clone()
+            y_in_emb.clone()
         };
 
         if let Some(ref l) = self.lstm {
             let _fp32 = AutocastGuard::enter(AutocastPolicy::Off);
-            let y_in_emb = emb
-                .narrow(1, self.context_size - 1, u_plus_1)?
-                .to_dtype(tensa_core::DType::F32)?;
+            let y_in_emb_f32 = y_in_emb.to_dtype(tensa_core::DType::F32)?;
             let dev = padded_targets.device();
             let w_ih = l.w_ih.effective_weight(qat_ops)?;
             let w_hh = l.w_hh.effective_weight(qat_ops)?;
             let bias = l.b_ih.var().add(&l.b_hh.var())?;
             // Pre-project input gates across all U+1 steps in ONE single GEMM.
-            let x_gates = y_in_emb.linear(&w_ih, Some(&bias))?; // [B, U+1, 4*H]
+            let x_gates = y_in_emb_f32.linear(&w_ih, Some(&bias))?; // [B, U+1, 4*H]
             let mut h = Variable::constant(init::zeros(dev, [b, l.hidden])?);
             let mut c = Variable::constant(init::zeros(dev, [b, l.hidden])?);
             let mut outs = Vec::with_capacity(u_plus_1);
@@ -2731,7 +2744,7 @@ fn run_zip_training_step<B: PrimBackend + TrainBackend>(
         [batch.batch_size, batch.max_t_in, FBANK_BINS],
     )?;
     if let Some(seed) = aug_seed {
-        feats_t = real_mic_augment_fbank(&feats_t, &RealMicAugConfig::default(), seed)?;
+        feats_t = crate::train::apply_masked_real_mic_augment(dev, &feats_t, batch, seed)?;
     }
     let feats_v = Variable::constant(feats_t);
     let padded_u = batch.max_u + model.cfg.context_size;
@@ -2740,6 +2753,8 @@ fn run_zip_training_step<B: PrimBackend + TrainBackend>(
     let targets_t = Tensor::from_slice_i32(dev, &batch.targets, [batch.batch_size, batch.max_u])?;
     let enc_lens_t = Tensor::from_slice_i32(dev, &batch.enc_lengths, [batch.batch_size])?;
     let tgt_lens_t = Tensor::from_slice_i32(dev, &batch.target_lengths, [batch.batch_size])?;
+    let (tdt_tok_scale, ctc_tok_scale) =
+        crate::train::batch_token_norm_scales(&batch.target_lengths);
 
     let max_t_out = model.cfg.output_frames(batch.max_t_in).max(1);
     let pruned = build_pruned_tdt_offsets(
@@ -2778,7 +2793,7 @@ fn run_zip_training_step<B: PrimBackend + TrainBackend>(
         )?;
 
         let tdt_chunk = batch.batch_size.clamp(1, 4);
-        let tdt_loss_var = FusedLinearTdtLossFn::apply(
+        let tdt_raw = FusedLinearTdtLossFn::apply(
             Arc::clone(ops.seq_ops),
             &fwd.joint,
             &fwd.out_weight,
@@ -2791,11 +2806,12 @@ fn run_zip_training_step<B: PrimBackend + TrainBackend>(
             tdt_cfg,
             tdt_chunk,
         )?;
+        let tdt_loss_var = tdt_raw.mul_scalar(tdt_tok_scale)?;
 
         let (mut total, ctc_loss_var) = if ctc_weight > 0.0
             && let Some(ref ctc_logits) = fwd.ctc_logits
         {
-            let cl = FusedCtcLossFn::apply(
+            let cl_raw = FusedCtcLossFn::apply(
                 Arc::clone(ops.seq_ops),
                 ctc_logits,
                 &targets_t,
@@ -2803,6 +2819,7 @@ fn run_zip_training_step<B: PrimBackend + TrainBackend>(
                 &tgt_lens_t,
                 ctc_cfg,
             )?;
+            let cl = cl_raw.mul_scalar(ctc_tok_scale)?;
             let sum = tdt_loss_var.add(&cl.mul_scalar(ctc_weight)?)?;
             (sum, Some(cl))
         } else {
@@ -3016,7 +3033,9 @@ fn run_zip_stage_loop<B: PrimBackend + TrainBackend>(
 
         let step_1 = step + 1;
         let is_log_step = step == 0 || step_1 % log_every == 0 || step_1 == total_steps;
-        let aug_seed = cfg.real_mic_aug.then(|| rng.random::<u64>());
+        let aug_prob = if phase == "stage2_qat" { 0.50_f32 } else { 0.75_f32 };
+        let aug_seed = (cfg.real_mic_aug && rng.random::<f32>() < aug_prob)
+            .then(|| rng.random::<u64>());
         match run_zip_training_step(
             dev,
             model,

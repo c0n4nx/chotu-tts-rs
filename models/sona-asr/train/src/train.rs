@@ -706,6 +706,8 @@ pub struct AsrBatch {
     pub batch_size: usize,
     /// Padded input 100 Hz Fbank frame length `max_t_in`.
     pub max_t_in: usize,
+    /// Unpadded input 100 Hz Fbank frame lengths `[B]`.
+    pub feat_lengths: Vec<i32>,
     /// Flattened `[B, max_t_in, 80]` features.
     pub feats: Vec<f32>,
     /// Padded output encoder frame lengths `[B]` (post-subsampling).
@@ -860,6 +862,7 @@ pub fn collate_batch(samples: &[&AsrSample], context_size: usize, output_ds: usi
         .max(1);
 
     let mut feats = vec![FBANK_PAD_VAL; b * max_t_in * FBANK_BINS];
+    let mut feat_lengths = Vec::with_capacity(b);
     let mut enc_lengths = Vec::with_capacity(b);
     let mut targets = vec![0i32; b * max_u];
     let padded_u = max_u + context_size;
@@ -868,6 +871,7 @@ pub fn collate_batch(samples: &[&AsrSample], context_size: usize, output_ds: usi
 
     for (bi, s) in samples.iter().enumerate() {
         let nf = s.num_frames.min(max_t_in);
+        feat_lengths.push(nf as i32);
         feats[bi * max_t_in * FBANK_BINS..bi * max_t_in * FBANK_BINS + nf * FBANK_BINS]
             .copy_from_slice(&s.feats[..nf * FBANK_BINS]);
         let tc = (nf.saturating_sub(7)) / 2;
@@ -886,6 +890,7 @@ pub fn collate_batch(samples: &[&AsrSample], context_size: usize, output_ds: usi
     AsrBatch {
         batch_size: b,
         max_t_in,
+        feat_lengths,
         feats,
         enc_lengths,
         max_u,
@@ -1095,9 +1100,65 @@ struct StepOps<'a, B: PrimBackend + TrainBackend> {
     qat_ops: Option<&'a Arc<SharedQatOps<B>>>,
 }
 
+/// Computes zero-sync per-token loss normalization scales `(tdt_scale, ctc_scale)` from
+/// `target_lengths` so `FusedLinearTdtLossFn` and `FusedCtcLossFn` (whose `SeqLossReduction::Mean`
+/// averages over `batch` while summing over `U` tokens) match PyTorch's per-token loss scale
+/// (`~1.0–3.5`) and never drown out `EncKD` (`~0.5–1.0`) or trigger length-dependent gradient spikes.
+#[must_use]
+pub(crate) fn batch_token_norm_scales(target_lengths: &[i32]) -> (f32, f32) {
+    if target_lengths.is_empty() {
+        return (1.0, 1.0);
+    }
+    let n = target_lengths.len() as f32;
+    let avg_u_plus_1 = target_lengths
+        .iter()
+        .map(|&u| (u.max(0) as f32) + 1.0)
+        .sum::<f32>()
+        / n;
+    let avg_u = target_lengths
+        .iter()
+        .map(|&u| u.max(1) as f32)
+        .sum::<f32>()
+        / n;
+    (1.0 / avg_u_plus_1.max(1.0), 1.0 / avg_u.max(1.0))
+}
+
+/// Applies GPU-native `real_mic_augment_fbank` while preserving exact `-15.942385` padding frames
+/// (`t >= feat_lengths[b]`) and leaving silence hard-negative utterances (`target_lengths[b] == 0`)
+/// untouched — preventing tail-frame noise from corrupting causal running norms or silence training.
+pub(crate) fn apply_masked_real_mic_augment<B: PrimBackend>(
+    dev: &Device<B>,
+    clean_feats: &Tensor<B>,
+    batch: &AsrBatch,
+    seed: u64,
+) -> Result<Tensor<B>> {
+    let b = batch.batch_size;
+    let max_t = batch.max_t_in;
+    let mut mask_host = vec![0.0f32; b * max_t];
+    let mut any_speech = false;
+    for bi in 0..b {
+        if batch.target_lengths[bi] <= 0 {
+            continue;
+        }
+        let valid_t = (batch.feat_lengths[bi].max(0) as usize).min(max_t);
+        if valid_t > 0 {
+            any_speech = true;
+            mask_host[bi * max_t..bi * max_t + valid_t].fill(1.0);
+        }
+    }
+    if !any_speech {
+        return Ok(clean_feats.clone());
+    }
+    let aug = real_mic_augment_fbank(clean_feats, &RealMicAugConfig::default(), seed)?;
+    let mask = Tensor::from_slice_f32(dev, &mask_host, [b, max_t, 1])?;
+    let inv_mask = mask.mul_scalar(-1.0)?.add_scalar(1.0)?;
+    Ok(aug.mul(&mask)?.add(&clean_feats.mul(&inv_mask)?)?)
+}
+
 /// Runs a single Zapformer v10 + logit-free `FusedLinearTdtLossFn` + `FusedCtcLossFn` + optional
-/// Offline EncKD step with cached `tensa 0.20.1` fused ops, zero-sync GPU real-mic augmentation,
-/// zero-sync device gradient clip guard, and optional BF16 Tensor Core autocast.
+/// Offline EncKD step with cached `tensa 0.20.1` fused ops, zero-sync masked GPU real-mic
+/// augmentation, per-token TDT/CTC normalization, zero-sync device gradient clip guard, and
+/// optional BF16 Tensor Core autocast.
 ///
 /// When `read_losses` is `false`, performs **zero** GPU-to-CPU host synchronizations for the
 /// entire step (returns `None`).
@@ -1128,7 +1189,7 @@ fn run_training_step<B: PrimBackend + TrainBackend>(
         [batch.batch_size, batch.max_t_in, FBANK_BINS],
     )?;
     if let Some(seed) = aug_seed {
-        feats_t = real_mic_augment_fbank(&feats_t, &RealMicAugConfig::default(), seed)?;
+        feats_t = apply_masked_real_mic_augment(dev, &feats_t, batch, seed)?;
     }
     let feats_v = Variable::constant(feats_t);
     let padded_u = batch.max_u + model.cfg.context_size;
@@ -1137,6 +1198,7 @@ fn run_training_step<B: PrimBackend + TrainBackend>(
     let targets_t = Tensor::from_slice_i32(dev, &batch.targets, [batch.batch_size, batch.max_u])?;
     let enc_lens_t = Tensor::from_slice_i32(dev, &batch.enc_lengths, [batch.batch_size])?;
     let tgt_lens_t = Tensor::from_slice_i32(dev, &batch.target_lengths, [batch.batch_size])?;
+    let (tdt_tok_scale, ctc_tok_scale) = batch_token_norm_scales(&batch.target_lengths);
 
     let max_t_out = model.output_frames(batch.max_t_in).max(1);
     let pruned = build_pruned_tdt_offsets(
@@ -1176,7 +1238,7 @@ fn run_training_step<B: PrimBackend + TrainBackend>(
 
         // Stream 4 utterances at a time through Linear + GPU TDT loss (zero full [B,T,S,V] logits)
         let tdt_chunk = batch.batch_size.clamp(1, 4);
-        let tdt_loss_var = FusedLinearTdtLossFn::apply(
+        let tdt_raw = FusedLinearTdtLossFn::apply(
             Arc::clone(ops.seq_ops),
             &fwd.joint,
             &fwd.out_weight,
@@ -1189,11 +1251,12 @@ fn run_training_step<B: PrimBackend + TrainBackend>(
             tdt_cfg,
             tdt_chunk,
         )?;
+        let tdt_loss_var = tdt_raw.mul_scalar(tdt_tok_scale)?;
 
         let (mut total, ctc_loss_var) = if ctc_weight > 0.0
             && let Some(ref ctc_logits) = fwd.ctc_logits
         {
-            let cl = FusedCtcLossFn::apply(
+            let cl_raw = FusedCtcLossFn::apply(
                 Arc::clone(ops.seq_ops),
                 ctc_logits,
                 &targets_t,
@@ -1201,6 +1264,7 @@ fn run_training_step<B: PrimBackend + TrainBackend>(
                 &tgt_lens_t,
                 ctc_cfg,
             )?;
+            let cl = cl_raw.mul_scalar(ctc_tok_scale)?;
             let sum = tdt_loss_var.add(&cl.mul_scalar(ctc_weight)?)?;
             (sum, Some(cl))
         } else {
@@ -1466,7 +1530,9 @@ fn run_stage_loop<B: PrimBackend + TrainBackend>(
 
         let step_1 = step + 1;
         let is_log_step = step == 0 || step_1 % log_every == 0 || step_1 == total_steps;
-        let aug_seed = cfg.real_mic_aug.then(|| rng.random::<u64>());
+        let aug_prob = if phase == "stage2_qat" { 0.50_f32 } else { 0.75_f32 };
+        let aug_seed = (cfg.real_mic_aug && rng.random::<f32>() < aug_prob)
+            .then(|| rng.random::<u64>());
         let step_res = run_training_step(
             dev,
             model,
@@ -2315,6 +2381,56 @@ mod tests {
             assert_eq!(mrep.steps, 2);
             assert!(mrep.final_loss.is_finite());
             assert!(mrep.final_enc_kd_loss.is_finite());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn masked_real_mic_augment_preserves_padding_and_silence_and_token_norm() -> Result<()> {
+        let dev = Device::new(Arc::new(CpuContext::new()))?;
+        let speech = AsrSample {
+            utt_id: "sp0".to_owned(),
+            feats: vec![-4.0; 24 * FBANK_BINS],
+            num_frames: 24,
+            targets: vec![1, 2, 3, 4],
+            text: "hi".to_owned(),
+        };
+        let silence = AsrSample {
+            utt_id: "sil0".to_owned(),
+            feats: vec![-12.5; 32 * FBANK_BINS],
+            num_frames: 32,
+            targets: Vec::new(),
+            text: String::new(),
+        };
+        let batch = collate_batch(&[&speech, &silence], 2, 2);
+        assert_eq!(batch.feat_lengths, vec![24, 32]);
+
+        let (tdt_s, ctc_s) = batch_token_norm_scales(&batch.target_lengths);
+        assert!((tdt_s - 1.0 / 3.0).abs() < 1e-6);
+        assert!((ctc_s - 1.0 / 2.5).abs() < 1e-6);
+
+        let clean = Tensor::from_slice_f32(&dev, &batch.feats, [2, 32, FBANK_BINS])?;
+        let aug = apply_masked_real_mic_augment(&dev, &clean, &batch, 123)?;
+        let out = aug.to_vec_f32()?;
+        // Speech tail padding frames [24..32) must remain exact FBANK_PAD_VAL
+        for t in 24..32 {
+            for k in 0..FBANK_BINS {
+                let v = out[t * FBANK_BINS + k];
+                assert!(
+                    (v - FBANK_PAD_VAL).abs() < 1e-5,
+                    "padded frame t={t} bin={k} corrupted: {v}"
+                );
+            }
+        }
+        // Silence utterance (batch index 1) must remain untouched (-12.5)
+        for t in 0..32 {
+            for k in 0..FBANK_BINS {
+                let v = out[(32 + t) * FBANK_BINS + k];
+                assert!(
+                    (v - (-12.5)).abs() < 1e-5,
+                    "silence frame t={t} bin={k} corrupted: {v}"
+                );
+            }
         }
         Ok(())
     }
