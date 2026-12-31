@@ -1,0 +1,35 @@
+# Stage 2 (A100 GPU): run live `tensa 0.18.0` CUDA smoke-test, train Zapformer-Nano-8M (TZF7
+# INT4g64) & Zapformer-Micro-VQ-4M (TZF8 2-bit 4D-VQ), verify `TinyAsrEngine` reload, and push
+# artifacts directly to HuggingFace (`mlpupil/tinyasr-bilingual-ckpt`).
+
+version = 1
+name = "tinyasr-tensa-v018-a100"
+priority = 65
+group = "tinyasr-bilingual"
+
+[resources]
+gpu_mode = "exclusive"
+workload = "train"
+min_vram_gib = 16.0
+bf16 = true
+max_minutes = 240
+resumable = true
+allow_kaggle = false
+
+[runner]
+kind = "shell"
+command = "bash run_tensa_cuda_train.sh train"
+
+[inputs]
+env_refs = ["HF_TOKEN"]
+files = [
+  "run_tensa_cuda_train.sh",
+  "/tmp/tinyasr-src.tar.gz",
+]
+
+[outputs]
+local_dir = "target/colab/tinyasr-tensa-v018"
+remote_paths = [
+  "/content/out/tinyasr-tensa/tinyasr_nano_8m.tzf.gz",
+  "/content/out/tinyasr-tensa/tinyasr_micro_vq_4m.tzf.gz",
+]

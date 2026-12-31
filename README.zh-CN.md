@@ -31,7 +31,7 @@
 | 模型 | 任务 | 权重体积 | 纯 Rust WASM 引擎 | 浏览器速度 | 目录 |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **`chotu-tts`** | 中英双语流式语音合成（TTS） | **`909 KB`**（`.ctts` INT8） | **`63.6 KB`**（gzip `~27 KB`） | **`40–45× RT`**（`<10 ms` 首包） | [`models/chotu-tts/`](./models/chotu-tts/) |
-| **`sona-asr`** | 中英双语流式语音识别（ASR） | **`3.6 MiB`**（TZF8 VQ/RVQ） / **`8.4 MiB`**（TZF7 INT4） | **`167 KB`**（gzip `68.8 KB`） | **`3.3–5.0× RT`** | [`models/sona-asr/`](./models/sona-asr/) |
+| **`tinyasr`** | 中英双语流式语音识别（ASR） | **`3.6 MiB`**（TZF8 VQ/RVQ） / **`8.4 MiB`**（TZF7 INT4） | **`167 KB`**（gzip `68.8 KB`） | **`3.3–5.0× RT`** | [`models/tinyasr/`](./models/tinyasr/) |
 
 ---
 
@@ -40,17 +40,17 @@
 ```text
 chotu-tts-rs/
 ├── Cargo.toml                  # 根 Rust workspace：members = ["models/*/core"]，exclude = ["models/*/train"]
-├── Makefile                    # 统一入口：make check / make check-chotu / make check-sona
+├── Makefile                    # 统一入口：make check / make check-chotu / make check-tinyasr
 ├── models/
 │   ├── chotu-tts/              # < 1 MB 双语流式 TTS（完整闭环）
 │   │   ├── core/               # crate: chotu-tts-core（原生 75× RT + 64 KB wasm32+simd128）
 │   │   ├── web/                # npm:   chotu-tts-web
 │   │   ├── train/              # crate: chotu-tts-train（独立 tensa GPU workspace）
 │   │   └── python/             # G2P 前端、.pt -> .ctts 导出、词典打包、训练辅助脚本
-│   └── sona-asr/               # < 4 MiB / < 8.5 MiB 双语流式 Zapformer v10 + TDT ASR
-│       ├── core/               # crate: sona-asr-core（原生 + 69 KB gz wasm32+simd128）
-│       ├── web/                # npm:   sona-asr-web
-│       ├── train/              # crate: sona-asr-train（独立 tensa 0.18 GPU workspace）
+│   └── tinyasr/               # < 4 MiB / < 8.5 MiB 双语流式 Zapformer v10 + TDT ASR
+│       ├── core/               # crate: tinyasr-core（原生 + 69 KB gz wasm32+simd128）
+│       ├── web/                # npm:   tinyasr-web
+│       ├── train/              # crate: tinyasr-train（独立 tensa 0.18 GPU workspace）
 │       ├── python/             # PyTorch Zapformer + TDT/CTC + 4D-VQ QAT + TZF7/TZF8 导出
 │       └── recipes/            # nano_8m (TZF7)、micro_vq_4m / micro_rvq_4m (TZF8) 与 colt 清单
 └── demo/                       # 静态 Web 演示前端（同步驱动 GitHub Pages 与 HF Space）
@@ -93,7 +93,7 @@ make demo
 
 ### 3. 训练与自定义微调
 
-GPU 训练（Apple Silicon Metal & NVIDIA CUDA）位于各模型独立的 Rust 训练工作区 [`models/chotu-tts/train/`](./models/chotu-tts/train/) 与 [`models/sona-asr/train/`](./models/sona-asr/train/)，底层基于 [`crates.io` 的 `tensa`](https://crates.io/crates/tensa)（`tensa-audio-train`）。详细训练配方与数据集见 [`models/chotu-tts/README.md`](./models/chotu-tts/README.md) 和 [`models/sona-asr/README.md`](./models/sona-asr/README.md)。
+GPU 训练（Apple Silicon Metal & NVIDIA CUDA）位于各模型独立的 Rust 训练工作区 [`models/chotu-tts/train/`](./models/chotu-tts/train/) 与 [`models/tinyasr/train/`](./models/tinyasr/train/)，底层基于 [`crates.io` 的 `tensa`](https://crates.io/crates/tensa)（`tensa-audio-train`）。详细训练配方与数据集见 [`models/chotu-tts/README.md`](./models/chotu-tts/README.md) 和 [`models/tinyasr/README.md`](./models/tinyasr/README.md)。
 
 ---
 

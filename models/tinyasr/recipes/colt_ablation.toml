@@ -1,0 +1,44 @@
+# PyTorch reference ablation spec for `colt queue` (Zapformer-Nano / Micro-VQ / Micro-RVQ).
+#
+# Usage (from repository root):
+#   colt queue plan --spec models/tinyasr/recipes/colt_ablation.toml
+#   colt queue submit --spec models/tinyasr/recipes/colt_ablation.toml \
+#     --group asr-bilingual-ablation \
+#     --sweep recipe=zapformer_nano_8m,zapformer_micro_vq_4m,zapformer_micro_rvq_4m \
+#     --json
+
+version = 1
+name = "tinyasr-py-{{recipe}}"
+priority = 55
+group = "asr-bilingual-ablation"
+
+[resources]
+gpu_mode = "exclusive"
+workload = "train"
+min_vram_gib = 14.0
+bf16 = false
+max_minutes = 240
+resumable = true
+allow_kaggle = true
+
+[runner]
+kind = "shell"
+command = "HF_HUB_DISABLE_XET=1 PYTHONUNBUFFERED=1 python3 -m pip install -q safetensors pyarrow soundfile sentencepiece huggingface_hub && HF_HUB_DISABLE_XET=1 PYTHONUNBUFFERED=1 python3 train_bilingual_asr.py --recipe {{recipe}}.json --stage all --out-dir /content/out/{{recipe}} --max-per-slice 3000 --steps-override 6000 --hf-repo mlpupil/tinyasr-bilingual-ckpt --seed 42"
+
+[inputs]
+env_refs = ["HF_TOKEN"]
+files = [
+  "../python/build_zh_en_tokenizer.py",
+  "../python/zapformer_model.py",
+  "../python/export_tzf.py",
+  "../python/train_bilingual_asr.py",
+  "zapformer_nano_8m.json",
+  "zapformer_micro_vq_4m.json",
+  "zapformer_micro_rvq_4m.json",
+]
+
+[outputs]
+local_dir = "target/colab/asr-ablation/{{recipe}}"
+remote_paths = [
+  "/content/out/{{recipe}}",
+]

@@ -31,7 +31,7 @@ This repository serves as a unified hub for ultra-compact (`< 1 MB` to `< 10 MB`
 | Model | Task | Weights Size | WASM Engine (`simd128`) | Speed (Browser) | Directory |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **`chotu-tts`** | Bilingual (`zh-Hans + en`) streaming TTS | **`909 KB`** (`.ctts` INT8) | **`63.6 KB`** (`~27 KB` gz) | **`40–45× RT`** (`<10 ms` TTFA) | [`models/chotu-tts/`](./models/chotu-tts/) |
-| **`sona-asr`** | Bilingual (`zh-Hans + en`) streaming ASR | **`3.6 MiB`** (TZF8 VQ/RVQ) / **`8.4 MiB`** (TZF7 INT4) | **`167 KB`** (`68.8 KB` gz) | **`3.3–5.0× RT`** | [`models/sona-asr/`](./models/sona-asr/) |
+| **`tinyasr`** | Bilingual (`zh-Hans + en`) streaming ASR | **`3.6 MiB`** (TZF8 VQ/RVQ) / **`8.4 MiB`** (TZF7 INT4) | **`167 KB`** (`68.8 KB` gz) | **`3.3–5.0× RT`** | [`models/tinyasr/`](./models/tinyasr/) |
 
 ---
 
@@ -40,17 +40,17 @@ This repository serves as a unified hub for ultra-compact (`< 1 MB` to `< 10 MB`
 ```text
 chotu-tts-rs/
 ├── Cargo.toml                  # Root Rust workspace: members = ["models/*/core"], exclude = ["models/*/train"]
-├── Makefile                    # Unified build & test entrypoints (make check / check-chotu / check-sona)
+├── Makefile                    # Unified build & test entrypoints (make check / check-chotu / check-tinyasr)
 ├── models/
 │   ├── chotu-tts/              # Sub-1 MB bilingual streaming TTS
 │   │   ├── core/               # crate: chotu-tts-core (native + 64 KB wasm32+simd128)
 │   │   ├── web/                # npm:   chotu-tts-web
 │   │   ├── train/              # crate: chotu-tts-train (standalone tensa GPU workspace)
 │   │   └── python/             # G2P frontend, .pt -> .ctts exporter, lexicon packer, training helpers
-│   └── sona-asr/               # < 4 MiB / < 8.5 MiB bilingual streaming Zapformer v10 + TDT ASR
-│       ├── core/               # crate: sona-asr-core (native + 69 KB gz wasm32+simd128)
-│       ├── web/                # npm:   sona-asr-web
-│       ├── train/              # crate: sona-asr-train (standalone tensa 0.18 GPU workspace)
+│   └── tinyasr/               # < 4 MiB / < 8.5 MiB bilingual streaming Zapformer v10 + TDT ASR
+│       ├── core/               # crate: tinyasr-core (native + 69 KB gz wasm32+simd128)
+│       ├── web/                # npm:   tinyasr-web
+│       ├── train/              # crate: tinyasr-train (standalone tensa 0.18 GPU workspace)
 │       ├── python/             # PyTorch Zapformer + TDT/CTC + 4D-VQ QAT + TZF7/TZF8 exporter
 │       └── recipes/            # nano_8m (TZF7), micro_vq_4m / micro_rvq_4m (TZF8), colt specs
 └── demo/                       # Zero-backend static web demo (powers GitHub Pages & HF Space)
@@ -121,7 +121,7 @@ uv run --with torch --with numpy \
 
 ### 5. Training & Custom Voices
 
-GPU training (Apple Silicon Metal & NVIDIA CUDA) lives in each model's standalone Rust trainer — [`models/chotu-tts/train/`](./models/chotu-tts/train/) and [`models/sona-asr/train/`](./models/sona-asr/train/) — powered by [`tensa`](https://crates.io/crates/tensa) (`tensa-audio-train`). See [`models/chotu-tts/README.md`](./models/chotu-tts/README.md) and [`models/sona-asr/README.md`](./models/sona-asr/README.md) for full recipes and dataset links.
+GPU training (Apple Silicon Metal & NVIDIA CUDA) lives in each model's standalone Rust trainer — [`models/chotu-tts/train/`](./models/chotu-tts/train/) and [`models/tinyasr/train/`](./models/tinyasr/train/) — powered by [`tensa`](https://crates.io/crates/tensa) (`tensa-audio-train`). See [`models/chotu-tts/README.md`](./models/chotu-tts/README.md) and [`models/tinyasr/README.md`](./models/tinyasr/README.md) for full recipes and dataset links.
 
 ---
 

@@ -1,0 +1,27 @@
+[package]
+name = "tinyasr-core"
+description = "Zero-bloat, zero-libm pure-Rust wasm32+simd128 streaming bilingual Zapformer v10 + TDT ASR engine"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+readme = "../README.md"
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/tinyasr-core"
+rust-version.workspace = true
+keywords = ["asr", "speech-recognition", "wasm", "simd", "zapformer"]
+categories.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+wasm = ["dep:wasm-bindgen"]
+
+[dependencies]
+wasm-bindgen = { version = "0.2.130", optional = true }
+
+[lints]
+workspace = true
