@@ -169,7 +169,13 @@ def load_distill_corpora(
     silence_ratio: float = 0.04,
     seed: int = 42,
 ) -> Tuple[List[Utterance], List[Utterance]]:
-    """Load real bilingual zh/en/code-switch corpora (including noisy LibriSpeech train-other-500)."""
+    """Load real-mic Mandarin-first bilingual zh/en/code-switch corpora (v2).
+
+    Eliminates the v1 domain shortcut (studio-clean AIShell zh vs noisy LibriSpeech other-500 en)
+    by anchoring Mandarin (~65% of corpus) on real crowdsourced laptop/phone microphones
+    (`common-voice-21.0 zh-CN`) and real YouTube/podcast conversational speech (`Emilia-ZH`),
+    keeping `AIShell` as a small studio anchor and balancing English (`~20%`) + `ASCEND` (`~15%`).
+    """
     import pyarrow.parquet as pq  # type: ignore
     from huggingface_hub import HfApi, hf_hub_download  # type: ignore
 
@@ -179,14 +185,25 @@ def load_distill_corpora(
     train_pool: List[Utterance] = []
     eval_pool: List[Utterance] = []
 
-    # (slice_name, repo_id, revision, tr_prefix, ev_prefix, text_cols, max_shards_tr, lowercase_if_allcaps)
+    zh_cv_cap = max(500, int(max_per_slice * 0.80))
+    zh_emilia_cap = max(500, int(max_per_slice * 0.95))
+    zh_fleurs_cap = max(200, int(max_per_slice * 0.10))
+    zh_aishell_cap = max(200, int(max_per_slice * 0.20))
+    en_fleurs_cap = max(200, int(max_per_slice * 0.10))
+    en_clean_cap = max(300, int(max_per_slice * 0.30))
+    en_other_cap = max(200, int(max_per_slice * 0.20))
+    cs_cap = max(300, int(max_per_slice * 0.40))
+
+    # (slice_name, repo_id, revision, tr_prefix, ev_prefix, text_cols, max_shards_tr, norm_caps, src_cap_tr)
     sources = [
-        ("zh", "google/fleurs", "refs/convert/parquet", "cmn_hans_cn/train/", "cmn_hans_cn/validation/", ("raw_transcription", "transcription"), 4, False),
-        ("zh", "carlot/AIShell", "main", "data/train-", "data/validation-", ("transcription", "text"), 35, False),
-        ("en", "google/fleurs", "refs/convert/parquet", "en_us/train/", "en_us/validation/", ("raw_transcription", "transcription"), 4, False),
-        ("en", "openslr/librispeech_asr", "main", "other/train.500/", "other/validation/", ("text",), 20, True),
-        ("en", "openslr/librispeech_asr", "main", "clean/train.100/", "clean/validation/", ("text",), 14, True),
-        ("code_switch", "CAiRE/ASCEND", "refs/convert/parquet", "main/train/", "main/validation/", ("transcription", "text"), 6, False),
+        ("zh", "keeve101/common-voice-21.0-2025-03-14-zh-CN-split", "main", "data/train-", "data/dev-", ("sentence", "text"), 4, False, zh_cv_cap),
+        ("zh", "Closed-TTS/Emilia-ZH", "main", "data/batch_00", "data/batch_099", ("text",), 8, False, zh_emilia_cap),
+        ("zh", "google/fleurs", "refs/convert/parquet", "cmn_hans_cn/train/", "cmn_hans_cn/validation/", ("raw_transcription", "transcription"), 4, False, zh_fleurs_cap),
+        ("zh", "carlot/AIShell", "main", "data/train-", "data/validation-", ("transcription", "text"), 8, False, zh_aishell_cap),
+        ("en", "google/fleurs", "refs/convert/parquet", "en_us/train/", "en_us/validation/", ("raw_transcription", "transcription"), 4, False, en_fleurs_cap),
+        ("en", "openslr/librispeech_asr", "main", "clean/train.100/", "clean/validation/", ("text",), 12, True, en_clean_cap),
+        ("en", "openslr/librispeech_asr", "main", "other/train.500/", "other/validation/", ("text",), 8, True, en_other_cap),
+        ("code_switch", "CAiRE/ASCEND", "refs/convert/parquet", "main/train/", "main/validation/", ("transcription", "text"), 6, False, cs_cap),
     ]
 
     slice_counts_tr: Dict[str, int] = {}
@@ -194,11 +211,10 @@ def load_distill_corpora(
     eval_text_hashes = set()
 
     for pass_name in ("eval", "train"):
-        for slice_name, repo_id, rev, tr_pref, ev_pref, text_cols, max_shards, norm_caps in sources:
+        for slice_name, repo_id, rev, tr_pref, ev_pref, text_cols, max_shards, norm_caps, src_cap_tr in sources:
             counts = slice_counts_ev if pass_name == "eval" else slice_counts_tr
-            limit = max(60, min(1000, max_per_slice // 15)) if pass_name == "eval" else max_per_slice
-            if counts.get(slice_name, 0) >= limit:
-                continue
+            src_limit = max(60, min(250, src_cap_tr // 40)) if pass_name == "eval" else src_cap_tr
+            src_got = 0
             prefix = ev_pref if pass_name == "eval" else tr_pref
             target_list = eval_pool if pass_name == "eval" else train_pool
             try:
@@ -213,7 +229,7 @@ def load_distill_corpora(
                 continue
 
             for pq_rel in pq_files:
-                if counts.get(slice_name, 0) >= limit:
+                if src_got >= src_limit:
                     break
                 try:
                     local_pq = hf_hub_download(repo_id=repo_id, filename=pq_rel, repo_type="dataset", revision=rev)
@@ -229,7 +245,7 @@ def load_distill_corpora(
 
                 texts_col = table[chosen_col].to_pylist()
                 audios_col = table["audio"].to_pylist()
-                need = limit - counts.get(slice_name, 0)
+                need = src_limit - src_got
                 if need <= 0:
                     break
                 candidates: List[Tuple[int, str, str, Dict[str, Any]]] = []
@@ -272,7 +288,7 @@ def load_distill_corpora(
                 n_workers = min(8, max(1, os.cpu_count() or 4))
                 with ThreadPoolExecutor(max_workers=n_workers) as pool:
                     for res in pool.map(_extract_one, candidates):
-                        if counts.get(slice_name, 0) >= limit:
+                        if src_got >= src_limit:
                             break
                         if res is None:
                             continue
@@ -282,13 +298,14 @@ def load_distill_corpora(
                         if pass_name == "eval":
                             eval_text_hashes.add(h)
                         counts[slice_name] = counts.get(slice_name, 0) + 1
+                        src_got += 1
                 del table, texts_col, audios_col, candidates
                 gc.collect()
             emit_colt_metric({
                 "phase": "data",
-                "message": f"loaded {repo_id} ({pass_name})",
+                "message": f"loaded {repo_id} ({pass_name}, +{src_got})",
                 "done": sum(counts.values()),
-                "total": limit * 3,
+                "total": sum(s[-1] for s in sources) if pass_name == "train" else len(sources) * 150,
                 "unit": "utts",
             })
 
@@ -346,10 +363,21 @@ def validate_distill_hygiene(
             if has_cjk_space_leak(u.text):
                 space_leaks += 1
     assert space_leaks == 0, f"Gate 0 FAIL: {space_leaks} CJK space leaks"
+    zh_n = slices.get("zh", 0)
+    en_n = slices.get("en", 0)
+    zh_punct = sum(1 for u in train_pool if u.slice_name == "zh" and any(p in u.text for p in "，。？！,?!"))
+    punct_rate_zh = round(zh_punct / max(1, zh_n), 4)
     if require_all_slices:
         for req in ("zh", "en", "code_switch", "silence"):
             assert slices.get(req, 0) > 0, f"Gate 0 FAIL: missing slice '{req}'"
-    stats = {"train_total": len(train_pool), "eval_total": len(eval_pool), "train_slices": slices, "vocab": tok.vocab_size}
+        assert zh_n >= en_n, f"Gate 0 FAIL: Mandarin slice ({zh_n}) must be >= English ({en_n}) to prevent real-mic language flip"
+    stats = {
+        "train_total": len(train_pool),
+        "eval_total": len(eval_pool),
+        "train_slices": slices,
+        "zh_punct_rate": punct_rate_zh,
+        "vocab": tok.vocab_size,
+    }
     print(f"[Gate 0 PASS] Distill corpus hygiene verified: {json.dumps(stats, ensure_ascii=False)}", flush=True)
     return stats
 
@@ -526,9 +554,17 @@ def export_teacher_enc_cache(
     out_dir: Path,
     device: torch.device,
     batch_size: int = 64,
+    tok: Optional[OfficialTinyAsrTokenizer] = None,
+    fbank_cache_dir: Optional[Path] = None,
+    pseudo_label_unpunct: bool = False,
 ) -> Path:
     """Precompute clean 67.2M Official Teacher encoder outputs (`[t_out, enc_dim]` float16) once
-    for downstream pure-Rust `tensa 0.20.0` `EncKD` distillation."""
+    for downstream pure-Rust `tensa 0.20.1` `EncKD` distillation.
+
+    When `pseudo_label_unpunct=True` and `tok`/`fbank_cache_dir` are provided, also runs the
+    frozen Official Teacher TDT decoder on unpunctuated utterances (`AIShell`, `LibriSpeech`,
+    `ASCEND`) to upgrade `train_tokens.json` with Official Teacher punctuated targets!
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     idx_path = out_dir / "teacher_enc_index.json"
     bin_path = out_dir / "train_teacher_enc.f16"
@@ -540,9 +576,15 @@ def export_teacher_enc_cache(
     )
     teacher_use_amp = device.type == "cuda"
 
-    # Process length-sorted utterances in batches to minimize padding waste
     order = sorted(range(len(train_pool)), key=lambda i: train_pool[i].fbank.shape[0])
     entries: Dict[str, List[int]] = {}
+    pseudo_tokens_by_idx: Dict[int, List[int]] = {}
+    pseudo_upgraded = 0
+    old_to_new: Dict[int, int] = (
+        {orig_id: new_id for new_id, orig_id in enumerate(tok.keep_ids)}
+        if tok is not None
+        else {}
+    )
     frame_offset = 0
     t0 = time.time()
     total = len(order)
@@ -567,6 +609,23 @@ def export_teacher_enc_cache(
             t_enc_f16 = t_enc.to(dtype=torch.float16).cpu().numpy()
             t_lens_cpu = t_enc_lens.cpu().tolist()
 
+            if pseudo_label_unpunct and tok is not None:
+                need_pl = [
+                    bi
+                    for bi, u in enumerate(batch)
+                    if u.slice_name != "silence"
+                    and u.text
+                    and not any(p in u.text for p in "，。？！,?!.")
+                ]
+                if need_pl:
+                    sub_idx = torch.tensor(need_pl, dtype=torch.long, device=device)
+                    decoded = teacher.greedy_decode_tdt(t_enc.index_select(0, sub_idx), t_enc_lens.index_select(0, sub_idx))
+                    for bi, full_ids in zip(need_pl, decoded):
+                        mapped = [old_to_new[tid] for tid in full_ids if tid in old_to_new and old_to_new[tid] > 0]
+                        if mapped:
+                            pseudo_tokens_by_idx[batch_idxs[bi]] = mapped
+                            pseudo_upgraded += 1
+
             for bi, u in enumerate(batch):
                 t_out = int(t_lens_cpu[bi])
                 if t_out <= 0:
@@ -587,6 +646,7 @@ def export_teacher_enc_cache(
                     "unit": "utts",
                     "rate": round(rate, 1),
                     "eta_secs": int((total - done) / max(1e-6, rate)),
+                    "metrics": {"pseudo_upgraded": pseudo_upgraded},
                 })
 
     tmp_bin.replace(bin_path)
@@ -603,6 +663,22 @@ def export_teacher_enc_cache(
         encoding="utf-8",
     )
     tmp_idx.replace(idx_path)
+
+    if pseudo_label_unpunct and tok is not None and fbank_cache_dir is not None and pseudo_tokens_by_idx:
+        tok.save(fbank_cache_dir)
+        encoded: List[List[int]] = []
+        for idx, u in enumerate(train_pool):
+            if u.slice_name == "silence":
+                encoded.append([])
+            elif idx in pseudo_tokens_by_idx:
+                encoded.append(pseudo_tokens_by_idx[idx])
+            else:
+                encoded.append(tok.encode(u.text))
+        tmp_tok = fbank_cache_dir / "train_tokens.json.tmp"
+        tmp_tok.write_text(json.dumps(encoded, separators=(",", ":")), encoding="utf-8")
+        tmp_tok.replace(fbank_cache_dir / "train_tokens.json")
+        print(f"[teacher-cache] Upgraded {pseudo_upgraded}/{len(train_pool)} unpunctuated targets with Official 67M Teacher pseudo-labels", flush=True)
+
     print(
         f"[teacher-cache] Exported {len(entries)} utts ({frame_offset} frames, dim={teacher.cfg.enc_out_dim}) "
         f"to {out_dir} in {time.time() - t0:.1f}s",
@@ -739,8 +815,14 @@ def run_distill_stage(
 
         optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast(device.type, enabled=use_amp, dtype=amp_dtype):
-            # 2. Student forward on REAL-MIC AUGMENTED audio
-            s_enc, s_enc_lens = student.forward_encoder(feats_aug, feat_lens_in)
+            # 2. Student forward on REAL-MIC AUGMENTED audio (mixed streaming chunk + full utterance)
+            s_chunk = rng.choice((-1, 32, 64, -1))
+            if isinstance(student, ZipformerV9aModel):
+                s_enc, s_enc_lens = student.forward_encoder(
+                    feats_aug, feat_lens_in, chunk_size=s_chunk, left_context_frames=(128 if s_chunk > 0 else -1)
+                )
+            else:
+                s_enc, s_enc_lens = student.forward_encoder(feats_aug, feat_lens_in)
             t_max = s_enc.shape[1]
             t_min = min(t_max, t_enc.shape[1])
 
@@ -1242,6 +1324,8 @@ def main() -> None:
     ap.add_argument("--out-dir", type=Path, default=Path("out/distill_v1_zip7m"))
     ap.add_argument("--fbank-cache", type=Path, default=Path("/tmp/fbank_distill_mmap"))
     ap.add_argument("--export-teacher-cache", type=Path, default=None, help="Optional dir to precompute Official Teacher enc_out float16 cache for tensa")
+    ap.add_argument("--teacher-pseudo-labels", action="store_true", help="Upgrade unpunctuated training targets with Official 67M Teacher punctuated TDT pseudo-labels")
+    ap.add_argument("--export-zip7m-init", type=Path, default=None, help="Optional path to export L2-pruned Official TinyASR warm-start .safetensors for pure-Rust tensa Zip7M")
     ap.add_argument("--prepare-only", action="store_true")
     ap.add_argument("--max-per-slice", type=int, default=30000)
     ap.add_argument("--batch-size", type=int, default=16)
@@ -1302,7 +1386,25 @@ def main() -> None:
     print(f"Loaded frozen Official TinyASR zh FP32 Teacher ({teacher.count_shipped_params():,} params) on {device}", flush=True)
 
     if args.export_teacher_cache is not None and not (args.export_teacher_cache / "teacher_enc_index.json").is_file():
-        export_teacher_enc_cache(teacher, train_pool, args.export_teacher_cache, device, batch_size=64)
+        export_teacher_enc_cache(
+            teacher,
+            train_pool,
+            args.export_teacher_cache,
+            device,
+            batch_size=64,
+            tok=tok,
+            fbank_cache_dir=args.fbank_cache,
+            pseudo_label_unpunct=args.teacher_pseudo_labels,
+        )
+    if args.export_zip7m_init is not None and not args.export_zip7m_init.is_file():
+        s_cfg_init = ZipformerV9aConfig.sona_zip_8m(vocab_size=tok.vocab_size, use_ctc=True)
+        s_init = ZipformerV9aModel(s_cfg_init)
+        prune_zipformer_from_teacher(teacher_sd, t_cfg, s_init, tok.keep_ids)
+        init_sd, _ = export_zipformer_clean_sd(s_init)
+        args.export_zip7m_init.parent.mkdir(parents=True, exist_ok=True)
+        save_safetensors(init_sd, str(args.export_zip7m_init))
+        print(f"[prepare] Exported L2-pruned Sona-Zip-7M warm-start checkpoint ({len(init_sd)} tensors) -> {args.export_zip7m_init}", flush=True)
+        del s_init, init_sd
     if args.prepare_only:
         print(f"[prepare-only] Fbank + Teacher cache ready: train={len(train_pool)} eval={len(eval_pool)}", flush=True)
         return

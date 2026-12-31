@@ -2582,8 +2582,20 @@ pub fn export_zipformer_to_tzf_bytes<B: PrimBackend>(
         );
         match spec {
             QatSpec::None => {
-                num_fp32_tensors += 1;
-                w.add_f32(name, &shape, &data);
+                let numel: usize = shape.iter().product();
+                let is_med_conv_or_2d = opts.qat_mode != QatMode::None
+                    && shape.len() >= 2
+                    && numel >= 2048
+                    && !name.starts_with("lang_")
+                    && !name.ends_with("chunkwise_conv_scale");
+                if is_med_conv_or_2d {
+                    num_int_tensors += 1;
+                    let cols = numel / shape[0].max(1);
+                    w.add_int8(name, &shape, cols.max(1), &data);
+                } else {
+                    num_fp32_tensors += 1;
+                    w.add_f32(name, &shape, &data);
+                }
             }
             QatSpec::IntGroup { bits, group } => {
                 num_int_tensors += 1;

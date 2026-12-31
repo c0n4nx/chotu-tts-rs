@@ -850,7 +850,6 @@ def prune_zipformer_from_teacher(
     # 1. Pick top encoder channels per stack (by output BiasNorm & FFN L2 energy)
     stack_ch: List[Tensor] = []
     for s in range(len(scfg.encoder_dim)):
-        t_d = teacher_cfg.encoder_dim[s]
         s_d = scfg.encoder_dim[s]
         pref = f"encoder.encoders.{s}.encoder" if teacher_cfg.downsampling_factor[s] > 1 else f"encoder.encoders.{s}"
         w_ref = teacher_sd[f"{pref}.layers.0.feed_forward2.in_proj.weight"]  # (ff, t_d)
@@ -858,7 +857,6 @@ def prune_zipformer_from_teacher(
         stack_ch.append(_top_idx(imp, s_d))
 
     # Encoder output channel mapping (from _get_full_dim_output) -> pick top max(scfg.encoder_dim)
-    max_td = teacher_cfg.enc_out_dim
     max_sd = scfg.enc_out_dim
     enc_out_imp = teacher_sd["joiner.encoder_proj.weight"].float().norm(dim=0)
     enc_out_idx = _top_idx(enc_out_imp, max_sd)
