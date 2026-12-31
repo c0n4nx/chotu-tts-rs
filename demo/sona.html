@@ -104,10 +104,8 @@
       <section class="card">
         <h2>1. 模型加载与推理参数</h2>
         <div class="row">
-          <button class="primary" id="btn-load-default">TinyASR-ZH 67M 原版裁剪 (26.8 MiB · 稳定推荐)</button>
-          <button id="btn-load-zip7m-int4">Sona-Zip-7M INT4 (v1 预览 · 50× RT)</button>
-          <button id="btn-load-zip7m-rvq3b">Sona-Zip-7M 3-bit RVQ (v1 预览 · 60× RT)</button>
-          <button id="btn-load-micro">Sona-Micro-4M (Wave 2 实验版)</button>
+          <button class="primary" id="btn-load-default">TinyASR-ZH 67M 原版裁剪 3-bit RVQ (25.0 MiB · 推荐)</button>
+          <button id="btn-load-mixed23b">TinyASR-ZH 67M 2/3-bit 混合压缩 (18.5 MiB · 轻量)</button>
           <label class="btn" for="file-model">选择本地 .tzf / .tzf.gz</label>
           <input id="file-model" type="file" accept=".tzf,.gz" />
         </div>
@@ -315,7 +313,7 @@
       await loadModelUrl([
         "./models/sona_tinyasr_zh_rvq3b.tzf",
         "./models/sona_tinyasr_zh_rvq3b.tzf.gz",
-        "./models/sona_zip_7m_int4.tzf",
+        "./models/sona_tinyasr_zh_mixed23b.tzf",
       ]);
     }
 
@@ -461,17 +459,11 @@
       }, 360);
     }
 
-    $("btn-load-zip7m-int4").addEventListener("click", () =>
-      loadModelUrl(["./models/sona_zip_7m_int4.tzf"])
-    );
-    $("btn-load-zip7m-rvq3b").addEventListener("click", () =>
-      loadModelUrl(["./models/sona_zip_7m_rvq3b.tzf"])
-    );
     $("btn-load-default").addEventListener("click", () =>
       loadModelUrl(["./models/sona_tinyasr_zh_rvq3b.tzf", "./models/sona_tinyasr_zh_rvq3b.tzf.gz"])
     );
-    $("btn-load-micro").addEventListener("click", () =>
-      loadModelUrl(["./models/sona_micro_rvq_4m.tzf", "./models/sona_micro_rvq_4m.tzf.gz"])
+    $("btn-load-mixed23b").addEventListener("click", () =>
+      loadModelUrl(["./models/sona_tinyasr_zh_mixed23b.tzf", "./models/sona_tinyasr_zh_mixed23b.tzf.gz"])
     );
     $("btn-mic").addEventListener("click", toggleMic);
     $("btn-sample-zh").addEventListener("click", () =>
