@@ -1,6 +1,6 @@
 NOTICE
 
-chotu-tts-rs
+tensa-zoo (formerly chotu-tts-rs)
 Copyright (c) 2026 Tyr Chen
 
 This repository's original source code, Rust wasm32+simd128 runtime, TypeScript
@@ -17,6 +17,6 @@ Third-Party & Upstream Acknowledgments:
      checkpoint format. Pretrained bilingual checkpoints hosted on Hugging Face
      were fine-tuned starting from upstream v0.3 weights.
 
-2. pinyin-pro (vendored in demo/vendor/pinyin-pro.mjs)
+2. pinyin-pro (vendored in studio/public/vendor/pinyin-pro.mjs)
    - Project: zh-lx/pinyin-pro (https://github.com/zh-lx/pinyin-pro)
    - License: MIT License

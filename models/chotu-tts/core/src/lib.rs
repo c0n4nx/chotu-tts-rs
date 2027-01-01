@@ -45,6 +45,13 @@ mod wasm_api {
             is_wasm_simd_enabled()
         }
 
+        /// Returns a compact JSON report of the shared `tensa-zoo-rt` WASM capabilities.
+        #[wasm_bindgen(js_name = runtimeCapabilitiesJson)]
+        #[must_use]
+        pub fn runtime_capabilities_json() -> String {
+            tensa_zoo_rt::wasm::runtime_capabilities_json()
+        }
+
         /// Resets all 9 streaming states (`enc_kv`, `dec_kv`, positions, conv buffers, phase, OLA).
         pub fn reset(&mut self) {
             self.inner.reset();

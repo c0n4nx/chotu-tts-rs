@@ -1,6 +1,6 @@
 // Dedicated Web Worker for zero-backend streaming Chotu-TTS v0.3 Bilingual
-// powered by our custom 64 KB pure-Rust wasm32+simd128 engine (zero ONNX Runtime!).
-import initWasm, { WasmChotuEngine } from "./vendor/chotu_tts_core.js";
+// powered by our custom 64 KB pure-Rust wasm32+simd128 engine (tensa-zoo-rt + chotu-tts-core).
+import initWasm, { WasmChotuEngine } from "../vendor/chotu_tts_core.js";
 import { BilingualG2P, decodeLexicon } from "./g2p.js";
 
 let wasmReady = false;
@@ -10,18 +10,22 @@ let activeVariant = null;
 let voiceCache = {};
 let cancelSeq = 0;
 
+function assetUrl(rel) {
+  return new URL(rel, import.meta.url).href;
+}
+
 async function ensureInit(variant) {
   if (!wasmReady) {
     postMessage({ type: "status", stage: "loading", text: "Initializing 64 KB pure-Rust WASM SIMD engine..." });
-    await initWasm({ module_or_path: new URL("./vendor/chotu_tts_core_bg.wasm", import.meta.url) });
+    await initWasm({ module_or_path: assetUrl("../vendor/chotu_tts_core_bg.wasm") });
     wasmReady = true;
   }
   if (!g2p) {
     postMessage({ type: "status", stage: "loading", text: "Loading bilingual G2P lexicons..." });
     const [vocab, zhTable, enLexBuf] = await Promise.all([
-      fetch("./models/vocab.json").then((r) => r.json()),
-      fetch("./data/zh_pinyin_ipa.json").then((r) => r.json()),
-      fetch("./data/en_lexicon.clex").then((r) => {
+      fetch(assetUrl("../models/vocab.json")).then((r) => r.json()),
+      fetch(assetUrl("../data/zh_pinyin_ipa.json")).then((r) => r.json()),
+      fetch(assetUrl("../data/en_lexicon.clex")).then((r) => {
         if (!r.ok) throw new Error(`Failed to fetch en_lexicon.clex: ${r.status}`);
         return r.arrayBuffer();
       }),
@@ -34,21 +38,24 @@ async function ensureInit(variant) {
     const sizeLabel = isFp32 ? "3.33 MB + 64 KB WASM" : "0.91 MB + 64 KB WASM";
     postMessage({ type: "status", stage: "loading", text: `Loading ${fname} (${sizeLabel})...` });
     const t0 = performance.now();
-    const buf = await fetch(`./models/${fname}`).then((r) => {
+    const buf = await fetch(assetUrl(`../models/${fname}`)).then((r) => {
       if (!r.ok) throw new Error(`Failed to fetch ${fname}: ${r.status}`);
       return r.arrayBuffer();
     });
     engines[variant] = new WasmChotuEngine(new Uint8Array(buf));
     const loadMs = performance.now() - t0;
     const simd = WasmChotuEngine.isSimdEnabled();
-    postMessage({ type: "modelReady", variant, loadMs, sizeLabel, simd });
+    const capabilities = WasmChotuEngine.runtimeCapabilitiesJson
+      ? JSON.parse(WasmChotuEngine.runtimeCapabilitiesJson())
+      : { runtime: "tensa-zoo-rt", simd128: simd, relaxedSimd: false };
+    postMessage({ type: "modelReady", variant, loadMs, sizeLabel, simd, capabilities });
   }
   activeVariant = variant;
 }
 
 async function getVoice(voiceId) {
   if (!voiceCache[voiceId]) {
-    const buf = await fetch(`./models/voices/${voiceId}.bin`).then((r) => {
+    const buf = await fetch(assetUrl(`../models/voices/${voiceId}.bin`)).then((r) => {
       if (!r.ok) throw new Error(`Voice ${voiceId} not found`);
       return r.arrayBuffer();
     });
@@ -123,7 +130,7 @@ self.onmessage = async (ev) => {
         const progress = Math.min(1, (pos + commit) / n);
         postMessage(
           { type: "chunk", pcm, chunkIdx, ttfaMs, progress, sampleRate: 24000 },
-          [pcm.buffer]
+          [pcm.buffer],
         );
         pos += commit;
         chunkIdx += 1;
@@ -136,7 +143,6 @@ self.onmessage = async (ev) => {
       return;
     }
     if (msg.type === "synthesizeFull") {
-      // Used by Article Reader lookahead prefetch, LLM streaming queue, and micro-alerts.
       const variant = msg.variant || activeVariant || "i8";
       await ensureInit(variant);
       const engine = engines[variant];
@@ -187,7 +193,7 @@ self.onmessage = async (ev) => {
           xrt,
           ipa,
         },
-        [merged.buffer]
+        [merged.buffer],
       );
     }
   } catch (err) {

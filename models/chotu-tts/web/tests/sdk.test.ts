@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { BilingualG2P, VOICES, concatPcm, decodeLexicon, encodeWav, isClexBuffer } from "../src/index.js";
 
-const demoDir = join(import.meta.dir, "../../../../demo");
+const demoDir = join(import.meta.dir, "../../../../studio/public");
 const vocab = JSON.parse(readFileSync(join(demoDir, "models/vocab.json"), "utf8"));
 const zhTable = JSON.parse(readFileSync(join(demoDir, "data/zh_pinyin_ipa.json"), "utf8"));
 const enLex = JSON.parse(readFileSync(join(demoDir, "data/en_lexicon.json"), "utf8"));

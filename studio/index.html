@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Tensa-Zoo — Pure-Rust Edge Models &amp; WebAssembly Studio</title>
+    <meta
+      name="description"
+      content="Pluggable pure-Rust WebAssembly SIMD128 edge model zoo & interactive Studio. Zero Python, zero ONNX Runtime, trained with tensa."
+    />
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <script>
+      try {
+        const p = new URLSearchParams(location.search);
+        const storedTheme = localStorage.getItem("tensa_zoo_theme_v1");
+        if (p.get("theme") === "dark" || (!p.get("theme") && storedTheme === "dark")) {
+          document.documentElement.classList.add("dark");
+        }
+        const storedLang = localStorage.getItem("tensa_zoo_lang_v1");
+        const paramLang = p.get("lang");
+        const lang =
+          paramLang === "zh" || paramLang === "zh-CN"
+            ? "zh"
+            : paramLang === "en"
+              ? "en"
+              : storedLang === "zh" || storedLang === "en"
+                ? storedLang
+                : navigator.language.toLowerCase().startsWith("zh")
+                  ? "zh"
+                  : "en";
+        document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+      } catch {}
+    </script>
+  </head>
+  <body class="bg-paper text-ink antialiased selection:bg-accent/20">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

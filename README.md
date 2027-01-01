@@ -1,121 +1,109 @@
-# chotu-tts-rs
+# tensa-zoo
 
-[中文说明](./README.zh-CN.md) · [Live Demo (GitHub Pages)](https://tyrchen.github.io/chotu-tts-rs/) · [Live Demo (HF Space)](https://huggingface.co/spaces/mlpupil/chotu-tts-bilingual) · [Model Weights (HF)](https://huggingface.co/mlpupil/chotu-v03-bilingual-ckpt) · [Public Dataset (HF)](https://huggingface.co/datasets/mlpupil/chotu-v03-bilingual-lance)
+[中文说明](./README.zh-CN.md) · [Live Site & Studio (GitHub Pages)](https://tyrchen.github.io/tensa-zoo/) · [Tensa Engine](https://github.com/tyrchen/tensa) · [Chotu-TTS Weights (HF)](https://huggingface.co/mlpupil/chotu-v03-bilingual-ckpt) · [Public Dataset (HF)](https://huggingface.co/datasets/mlpupil/chotu-v03-bilingual-lance)
 
-**Sub-1 MB zero-backend Chinese + English streaming neural TTS** powered by a **`64 KB` pure-Rust `wasm32 + simd128` engine** (zero ONNX Runtime, zero `libm`, `#![forbid(unsafe_code)]`) paired with **`909 KB` compact quantized weights**.
-
-Strictly compatible with upstream [`KingNish24/chotu-tts` v0.3](https://github.com/KingNish24/chotu-tts) (`0-byte vocab.json diff`, 10 external `896 B` voices: 8 original English voices + 2 Mandarin/code-switching voices `zf_wenjing` & `zm_zheyuan`).
+**Pure-Rust, zero-Python hub for ultra-compact edge & browser AI models** — built on a shared `#![forbid(unsafe_code)]` WebAssembly SIMD128 runtime ([`crates/tensa-zoo-rt`](./crates/tensa-zoo-rt/)), per-model inference engines & [`tensa`](https://github.com/tyrchen/tensa) GPU trainers ([`models/`](./models/)), and a unified, pluggable, bilingual (`EN` / `zh-CN`) **[Tensa-Zoo Studio](./studio/)** that runs identically on localhost and GitHub Pages.
 
 ---
 
-## Why `chotu-tts-rs`?
+## Models in the Zoo
 
-Shipping a `< 1 MB` TTS model in the browser via generic `onnxruntime-web` still forced users to download a **`14.5 MB` WASM runtime** — 14× larger than the model itself. `chotu-tts-rs` compiles the entire Chotu-TTS v0.3 streaming predictor, 512-point FFT, and DSP ConvNeXt-FiLM vocoder directly into a dedicated **63.6 KB** WebAssembly SIMD128 binary:
-
-| Metric | ONNX Runtime Web | `chotu-tts-rs` (Pure Rust WASM SIMD) | Improvement |
-| :--- | :---: | :---: | :---: |
-| **WASM Engine Binary** | `14,501 KB` (`14.2 MB`) | **`63.6 KB`** (`~27 KB` gzipped) | **`228×` smaller** |
-| **JS Glue** | `76.7 KB` | **`9.5 KB`** | **`8×` smaller** |
-| **Model Weights (INT8)** | `969.2 KB` (`int8_min.onnx`) | **`909.5 KB`** (`.ctts`) + optional `3.33 MB` FP32 lossless | Smaller + lossless option |
-| **Engine + Model First Load** | `15.55 MB` | **`0.98 MB`** (`< 1 MB`) | **`15.8×` smaller** |
-| **Browser Latency / Speed (Chrome)** | `8–10 ms` / `52× RT` | **`9–11 ms` TTFA / `40–45× RT`** (Native Rust: **`75.6× RT`**) | Instant real-time streaming |
-| **Numerical Parity (FP32 vs PyTorch)** | — | **`corr = 0.999996`** (INT8 log-spec `corr = 0.993`) | Zero quality loss |
-| **Safety & Dependencies** | C++ / Emscripten | **`#![forbid(unsafe_code)]`**, **0 runtime crates**, **0 `libm` funcs** | Clean & auditable |
-
----
-
-## Models in This Repository
-
-This repository serves as a unified hub for compact, `#![forbid(unsafe_code)]`, zero-dependency pure-Rust (`wasm32 + simd128` + native) speech & edge ML models and their pure-Rust `tensa` GPU trainers (**zero Python anywhere**):
-
-| Model | Task | Weights Size | WASM Engine (`simd128`) | Speed (Browser) | Directory |
+| Model | Task | Compact Weights | WASM Engine (`simd128`) | Browser Speed | Core / Trainer / SDK |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **`chotu-tts`** | Bilingual (`zh-Hans + en`) streaming TTS | **`909 KB`** (`.ctts` INT8) | **`63.6 KB`** (`~27 KB` gz) | **`40–45× RT`** (`<10 ms` TTFA) | [`models/chotu-tts/`](./models/chotu-tts/) |
-| **`tinyasr`** | Bilingual (`zh-Hans + en`) streaming ASR | **`25.0 MiB`** (RVQ 3-bit `.tzf.gz`) / **`18.5 MiB`** (Mixed 2/3-bit) | **`167 KB`** (`68.8 KB` gz) | **`3.3–5.0× RT`** | [`models/tinyasr/`](./models/tinyasr/) |
+| **`tinyasr`** | Bilingual (`zh-Hans + en`) streaming ASR | **`25.0 MiB`** (RVQ 3-bit `.tzf.gz`) / **`18.5 MiB`** (Mixed 2/3-bit) | **`167–340 KB`** (`simd128` + `relaxed-simd`) | **`3.3–5.0× RT`** (Live Mic) | [`models/tinyasr/`](./models/tinyasr/) |
 
 ---
 
-## Repository Layout
+## Why `tensa-zoo`?
+
+Generic `onnxruntime-web` forces a **`14.5 MB`** WASM runtime download before loading even a sub-1 MB model. `tensa-zoo` compiles dedicated `#![forbid(unsafe_code)]`, zero-dependency, zero-`libm` Rust engines on top of shared `tensa-zoo-rt` primitives:
+
+| Metric | ONNX Runtime Web | `tensa-zoo` (`chotu-tts`) | `tensa-zoo` (`tinyasr`) |
+| :--- | :---: | :---: | :---: |
+| **WASM Engine Binary** | `14,501 KB` (`14.2 MB`) | **`63.6 KB`** (`228×` smaller) | **`167–340 KB`** (`simd128` + FMA) |
+| **Model Weights** | `969 KB – 67+ MB` | **`909.5 KB`** (`.ctts`) / `3.33 MB` FP32 | **`18.5–25.0 MiB`** (`.tzf.gz` 4D-RVQ) |
+| **Browser Latency / Speed** | Heavy cold start | **`< 10 ms` TTFA / `40–45× RT`** | **`3.3–5.0× RT`** (live streaming mic) |
+| **Training Stack** | Python / PyTorch | **Pure Rust `tensa 0.21`** (Metal & CUDA) | **Pure Rust `tensa 0.21`** (Metal & CUDA) |
+| **Safety & Dependencies** | C++ / Emscripten | **`#![forbid(unsafe_code)]`**, **0 runtime crates** | **`#![forbid(unsafe_code)]`**, **0 runtime crates** |
+
+---
+
+## Architecture & Repository Layout
 
 ```text
-chotu-tts-rs/
-├── Cargo.toml                  # Root Rust workspace: members = ["models/*/core"], exclude = ["models/*/train"]
-├── Makefile                    # Unified build & test entrypoints (make check / check-train / demo)
+tensa-zoo/
+├── Cargo.toml                       # Root Rust workspace: crates/* + models/*/core (excludes models/*/train)
+├── Makefile                         # Unified entrypoints: make studio / studio-dev / check / check-train
+├── crates/
+│   └── tensa-zoo-rt/                # Shared #![forbid(unsafe_code)] Rust & WASM SIMD128 runtime foundation
+│       └── src/{math,simd,binary,audio,wasm}.rs
 ├── models/
-│   ├── chotu-tts/              # Sub-1 MB bilingual streaming TTS
-│   │   ├── core/               # crate: chotu-tts-core (native + 64 KB wasm32+simd128)
-│   │   ├── web/                # npm:   chotu-tts-web (browser SDK + Bun lexicon packer)
-│   │   └── train/              # crate: chotu-tts-train (standalone tensa GPU workspace)
-│   └── tinyasr/                # Bilingual streaming Zipformer v9a & Zapformer v10 + TDT ASR
-│       ├── core/               # crate: tinyasr-core (native + wasm32+simd128)
-│       ├── web/                # npm:   tinyasr-web
-│       ├── train/              # crate: tinyasr-train (standalone tensa GPU trainer & TZF8 pruner)
-│       └── recipes/            # JSON model architecture configs
-└── demo/                       # Zero-backend static web demo + Bun dev server (serve.ts)
+│   ├── chotu-tts/                   # Sub-1 MB bilingual streaming TTS
+│   │   ├── core/                    # crate: chotu-tts-core (native + 64 KB wasm32+simd128)
+│   │   ├── web/                     # npm:   chotu-tts-web (TypeScript SDK + Bun CLEX lexicon packer)
+│   │   └── train/                   # crate: chotu-tts-train (standalone tensa 0.21 GPU workspace)
+│   └── tinyasr/                     # Bilingual streaming Zipformer v9a & Zapformer v10 + TDT ASR
+│       ├── core/                    # crate: tinyasr-core (native + wasm32+simd128 / relaxed-simd)
+│       ├── web/                     # npm:   tinyasr-web (TypeScript SDK)
+│       ├── train/                   # crate: tinyasr-train (standalone tensa 0.21 GPU trainer & TZF8 pruner)
+│       └── recipes/                 # JSON model architecture configs
+└── studio/                          # Unified bilingual Landing Page + Pluggable Tensa-Zoo Studio (Vite + React + Tailwind v4)
+    ├── serve.ts                     # Pure-Bun static server (local mirror of GitHub Pages)
+    ├── public/                      # Shared static assets (data/, models/, samples/, vendor/, workers/)
+    └── src/
+        ├── pages/                   # LandingPage, StudioShell, CatalogPage, RuntimePage
+        └── plugins/                 # ZooModelPlugin contract + registry.ts + per-model workspaces
 ```
 
 ---
 
 ## Quick Start
 
-### 1. Browser TypeScript SDK (`chotu-tts-web`)
+### 1. Run Tensa-Zoo Studio Locally (Zero Python)
 
 ```bash
-npm install chotu-tts-web
+rustup target add wasm32-unknown-unknown
+
+# Build all pure-Rust WASM engines + production Studio bundle and serve on :8787
+make studio
+# Landing Page → http://127.0.0.1:8787/
+# Studio       → http://127.0.0.1:8787/#/studio
+
+# Or run Vite HMR dev server while developing new model plugins
+make studio-dev
+```
+
+### 2. Use the TypeScript Browser SDKs
+
+```bash
+npm install chotu-tts-web   # 64 KB bundled WASM + 909 KB bilingual streaming TTS
 ```
 
 ```ts
 import { ChotuTTS } from "chotu-tts-web";
 
-const tts = await ChotuTTS.create({ precision: "i8" }); // 64 KB bundled WASM + 909 KB weights
-
-// Stream directly to browser speakers (< 10 ms time-to-first-audio)
-await tts.speak("我们用 Rust 在浏览器里运行不到 1 MB 的中英双语流式语音合成。", {
-  voice: "zf_wenjing",
-});
-
-// Or consume raw 24 kHz PCM chunks incrementally
-for await (const chunk of tts.stream("Hello from pure Rust WebAssembly SIMD!", { voice: "af_heart" })) {
-  console.log(chunk.chunkIdx, chunk.pcm.length, chunk.ttfaMs);
-}
+const tts = await ChotuTTS.create({ precision: "i8" });
+await tts.speak("我们用纯 Rust 把语音引擎塞进了 64 KB WebAssembly。", { voice: "zf_wenjing" });
 ```
 
-### 2. Rust Core (`chotu-tts-core`)
+### 3. Add a New Edge Model (3 Steps)
+
+1. **Core & Trainer**: Create `models/<name>/{core,web,train}` depending on `crates/tensa-zoo-rt` for zero-`libm` math/SIMD/binary/audio primitives and `tensa` for GPU training.
+2. **Studio Plugin**: Export a `ZooModelPlugin` in `studio/src/plugins/<name>/index.tsx`.
+3. **Register**: Append it to `ZOO_PLUGINS` in [`studio/src/plugins/registry.ts`](./studio/src/plugins/registry.ts) — the Landing Page showcase, Studio sidebar, Model Catalog, and Runtime Inspector update automatically.
+
+### 4. Full Local Verification
 
 ```bash
-cargo add chotu-tts-core
+make check        # rustfmt + clippy (native & wasm32) + Web SDKs + Studio build + all unit/WASM tests
+make check-train  # clippy + release tests for both pure-Rust tensa GPU trainers
 ```
-
-```rust
-use chotu_tts_core::ChotuStreamEngine;
-
-let mut engine = ChotuStreamEngine::from_bytes(&ctts_bytes)?;
-engine.reset();
-let pcm_24khz: Vec<f32> = engine.step(&phoneme_window, &voice_vec_224, commit_len)?;
-```
-
-Build the 64 KB `wasm32 + simd128` bundle locally:
-
-```bash
-rustup target add wasm32-unknown-unknown
-make build-wasm
-```
-
-### 3. Run the Static Demo Locally
-
-```bash
-make demo
-# Open http://127.0.0.1:8787
-```
-
-### 4. Training & Custom Voices
-
-GPU training (Apple Silicon Metal & NVIDIA CUDA) lives in each model's standalone pure-Rust trainer — [`models/chotu-tts/train/`](./models/chotu-tts/train/) and [`models/tinyasr/train/`](./models/tinyasr/train/) — powered by [`tensa`](https://crates.io/crates/tensa) (`tensa-audio-train`). See [`models/chotu-tts/README.md`](./models/chotu-tts/README.md) and [`models/tinyasr/README.md`](./models/tinyasr/README.md) for full recipes and dataset links.
 
 ---
 
 ## Credits & License
 
-- Built on the upstream [`KingNish24/chotu-tts`](https://github.com/KingNish24/chotu-tts) v0.3 architecture (Apache-2.0); see [NOTICE](./NOTICE).
-- Trained in pure Rust with [`tyrchen/tensa`](https://github.com/tyrchen/tensa).
-- Licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`)** — see [LICENSE](./LICENSE).
+- Built as the edge-model companion to [`tyrchen/tensa`](https://github.com/tyrchen/tensa).
+- Upstream model acknowledgments live in [NOTICE](./NOTICE).
+- Licensed under **MIT + NO CLAUDE License (`MITNC-1.0`)**; see [LICENSE](./LICENSE).

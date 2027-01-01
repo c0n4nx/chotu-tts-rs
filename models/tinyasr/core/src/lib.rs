@@ -171,33 +171,7 @@ impl Default for AsrDecodeOptions {
     }
 }
 
-/// Applies safe RMS auto-gain to quiet speech (`5e-4 < rms < 0.03`) so low-level microphones
-/// (`-48 dBFS`) do not clip to Kaldi's `f32::EPSILON` log-mel floor. Silence and normal-level
-/// speech (`rms >= 0.03`) return `None` (zero allocation, bit-exact passthrough).
-#[must_use]
-pub fn apply_auto_gain(pcm: &[f32]) -> Option<Vec<f32>> {
-    if pcm.is_empty() {
-        return None;
-    }
-    let mut sum_sq = 0.0f64;
-    let mut peak = 0.0f32;
-    for &s in pcm {
-        sum_sq += (s as f64) * (s as f64);
-        let a = s.abs();
-        if a > peak {
-            peak = a;
-        }
-    }
-    let rms = (sum_sq / (pcm.len() as f64)).sqrt() as f32;
-    if rms <= 5.0e-4 || rms >= 0.03 || peak <= 1.0e-6 {
-        return None;
-    }
-    let gain = (0.06 / rms).min(0.95 / peak).min(40.0);
-    if gain <= 1.05 {
-        return None;
-    }
-    Some(pcm.iter().map(|&s| (s * gain).clamp(-1.0, 1.0)).collect())
-}
+pub use tensa_zoo_rt::apply_auto_gain;
 
 /// Decoded token with piece string, encoder frame index, timestamp in seconds, and log-probability.
 #[derive(Debug, Clone, PartialEq)]
@@ -722,6 +696,13 @@ mod wasm_api {
         #[must_use]
         pub fn is_relaxed_simd_enabled() -> bool {
             is_wasm_relaxed_simd_enabled()
+        }
+
+        /// Returns a compact JSON report of the shared `tensa-zoo-rt` WASM capabilities.
+        #[wasm_bindgen(js_name = runtimeCapabilitiesJson)]
+        #[must_use]
+        pub fn runtime_capabilities_json() -> String {
+            tensa_zoo_rt::wasm::runtime_capabilities_json()
         }
 
         /// Returns the expected PCM input sample rate (`16000`).

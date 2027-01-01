@@ -21,7 +21,7 @@ cargo run --release --manifest-path models/tinyasr/train/Cargo.toml -- \
   prune-official \
   --ckpt-dir /path/to/TinyASR/checkpoints/float32/zh \
   --scheme rvq3b \
-  --out demo/models/tinyasr_zh_rvq3b.tzf
+  --out studio/public/models/tinyasr_zh_rvq3b.tzf
 ```
 
 ## 3. 二进制格式规范（TZF7 与 TZF8）
@@ -35,9 +35,9 @@ cargo run --release --manifest-path models/tinyasr/train/Cargo.toml -- \
 ## 4. 本地构建、测试与浏览器 Demo
 
 ```bash
-# 编译 WASM (SIMD128 + Relaxed-SIMD) 并启动纯 Bun 本地演示服务
-make demo-tinyasr
-# 访问 http://127.0.0.1:8787/tinyasr.html
+# 编译全部 WASM (SIMD128 + Relaxed-SIMD) 并启动 Tensa-Zoo Studio
+make studio
+# 访问 http://127.0.0.1:8787/#/studio/tinyasr
 
 # 运行 Rust + WASM + TypeScript 全量检查
 make check-tinyasr

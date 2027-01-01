@@ -1,15 +1,20 @@
-// Dedicated ES-module Web Worker running pure-Rust WASM SIMD128 TinyASR off the UI thread.
-import initWasm, { WasmTinyAsrEngine } from "./vendor/tinyasr_core.js";
+// Dedicated ES-module Web Worker running pure-Rust WASM SIMD128 / Relaxed-SIMD TinyASR
+// off the UI thread (tensa-zoo-rt + tinyasr-core).
+import initWasm, { WasmTinyAsrEngine } from "../vendor/tinyasr_core.js";
 
 let wasmReady = false;
 let engine = null;
 
+function assetUrl(rel) {
+  return new URL(rel, import.meta.url).href;
+}
+
 async function ensureWasm() {
   if (wasmReady) return;
   try {
-    await initWasm({ module_or_path: "./vendor/tinyasr_core_relaxed_bg.wasm" });
+    await initWasm({ module_or_path: assetUrl("../vendor/tinyasr_core_relaxed_bg.wasm") });
   } catch (_) {
-    await initWasm({ module_or_path: "./vendor/tinyasr_core_bg.wasm" });
+    await initWasm({ module_or_path: assetUrl("../vendor/tinyasr_core_bg.wasm") });
   }
   wasmReady = true;
 }
@@ -30,6 +35,15 @@ self.onmessage = async (ev) => {
   try {
     if (type === "init") {
       await ensureWasm();
+      const capabilities = WasmTinyAsrEngine.runtimeCapabilitiesJson
+        ? JSON.parse(WasmTinyAsrEngine.runtimeCapabilitiesJson())
+        : {
+            runtime: "tensa-zoo-rt",
+            simd128: WasmTinyAsrEngine.isSimdEnabled(),
+            relaxedSimd: WasmTinyAsrEngine.isRelaxedSimdEnabled
+              ? WasmTinyAsrEngine.isRelaxedSimdEnabled()
+              : false,
+          };
       self.postMessage({
         id,
         ok: true,
@@ -38,6 +52,7 @@ self.onmessage = async (ev) => {
           ? WasmTinyAsrEngine.isRelaxedSimdEnabled()
           : false,
         sampleRate: WasmTinyAsrEngine.sampleRate(),
+        capabilities,
       });
       return;
     }
@@ -58,9 +73,7 @@ self.onmessage = async (ev) => {
     }
 
     if (type === "transcribe") {
-      if (!engine) {
-        throw new Error("ASR engine not loaded");
-      }
+      if (!engine) throw new Error("ASR engine not loaded");
       const pcm = new Float32Array(msg.pcmBuffer);
       const langIdx = msg.langIdx ?? 0;
       const beam = msg.beam ?? 1;

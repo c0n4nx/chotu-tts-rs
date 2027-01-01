@@ -7,7 +7,8 @@
 use core::f32::consts::PI;
 
 use crate::fft::{Fft512, N_BINS, N_FFT};
-use crate::simd::{exp_fast, f16_to_f32, ln_fast, log10_fast, sin_cos_fast};
+use crate::simd::{exp_fast, ln_fast, log10_fast, sin_cos_fast};
+use tensa_zoo_rt::BinaryReader;
 
 /// Magic bytes identifying a Chotu-TTS v0.3 compact binary weight blob.
 pub const CTTS_MAGIC: [u8; 4] = *b"CTTS";
@@ -262,54 +263,40 @@ pub struct ChotuWeights {
 }
 
 struct Reader<'a> {
-    buf: &'a [u8],
-    pos: usize,
+    inner: BinaryReader<'a>,
 }
 
 impl<'a> Reader<'a> {
     fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+        Self {
+            inner: BinaryReader::new(buf),
+        }
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], &'static str> {
-        let end = self.pos.checked_add(n).ok_or("ctts: offset overflow")?;
-        if end > self.buf.len() {
-            return Err("ctts: unexpected EOF");
-        }
-        let s = &self.buf[self.pos..end];
-        self.pos = end;
-        Ok(s)
+        self.inner.take(n).map_err(|_| "ctts: unexpected EOF")
     }
 
     fn u32(&mut self) -> Result<u32, &'static str> {
-        let b = self.take(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        self.inner.u32().map_err(|_| "ctts: unexpected EOF")
     }
 
     fn f32(&mut self) -> Result<f32, &'static str> {
-        let b = self.take(4)?;
-        Ok(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        self.inner.f32().map_err(|_| "ctts: unexpected EOF")
     }
 
     fn vec_f32(&mut self, n: usize) -> Result<Vec<f32>, &'static str> {
-        let bytes = self.take(n * 4)?;
-        let mut out = Vec::with_capacity(n);
-        for &c in bytes.as_chunks::<4>().0 {
-            out.push(f32::from_le_bytes(c));
-        }
-        Ok(out)
+        self.inner.vec_f32(n).map_err(|_| "ctts: unexpected EOF")
     }
 
     fn vec_small(&mut self, n: usize, f16: bool) -> Result<Vec<f32>, &'static str> {
         if !f16 {
-            return self.vec_f32(n);
+            self.vec_f32(n)
+        } else {
+            self.inner
+                .vec_f16_as_f32(n)
+                .map_err(|_| "ctts: unexpected EOF")
         }
-        let bytes = self.take(n * 2)?;
-        let mut out = Vec::with_capacity(n);
-        for &c in bytes.as_chunks::<2>().0 {
-            out.push(f16_to_f32(u16::from_le_bytes(c)));
-        }
-        Ok(out)
     }
 
     /// Reads a matrix (`i8` per-row quantized or raw `f32`) and unpacks it to contiguous `f32`.
@@ -490,7 +477,7 @@ impl ChotuWeights {
         let creak_re = r.noise_bank(creak_frames * N_BINS, noise_i8)?;
         let creak_im = r.noise_bank(creak_frames * N_BINS, noise_i8)?;
 
-        if r.pos != bytes.len() {
+        if r.inner.position() != bytes.len() {
             return Err("ctts: trailing unread bytes in weight blob");
         }
 

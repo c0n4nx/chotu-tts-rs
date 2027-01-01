@@ -1,0 +1,100 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --color-accent: var(--tz-accent);
+  --color-accent-hover: var(--tz-accent-hover);
+  --color-paper: var(--tz-bg);
+  --color-paper-alt: var(--tz-bg-alt);
+  --color-surface: var(--tz-card);
+  --color-surface-soft: var(--tz-card-soft);
+  --color-ink: var(--tz-ink);
+  --color-ink-muted: var(--tz-ink-2);
+  --color-ink-faint: var(--tz-ink-3);
+  --color-hairline: var(--tz-border);
+  --color-emerald-brand: var(--tz-emerald);
+  --color-metal-brand: var(--tz-metal);
+}
+
+:root {
+  --tz-bg: #faf9f5;
+  --tz-bg-alt: #f3f1ea;
+  --tz-card: #ffffff;
+  --tz-card-soft: #f5f3ec;
+  --tz-border: rgba(29, 29, 31, 0.09);
+  --tz-border-strong: rgba(29, 29, 31, 0.16);
+  --tz-ink: #1d1d1f;
+  --tz-ink-2: #5b5b60;
+  --tz-ink-3: #86868b;
+  --tz-accent: #d97757;
+  --tz-accent-hover: #c56242;
+  --tz-emerald: #1b7a4e;
+  --tz-metal: #0071e3;
+}
+
+html.dark {
+  --tz-bg: #0e0d0c;
+  --tz-bg-alt: #141311;
+  --tz-card: #191816;
+  --tz-card-soft: #22201d;
+  --tz-border: rgba(255, 255, 255, 0.09);
+  --tz-border-strong: rgba(255, 255, 255, 0.16);
+  --tz-ink: #f5f3ee;
+  --tz-ink-2: #a9a69f;
+  --tz-ink-3: #7c7972;
+  --tz-accent: #ef8a68;
+  --tz-accent-hover: #f39c7e;
+  --tz-emerald: #46d18d;
+  --tz-metal: #4da3ff;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    font-family:
+      "SF Pro Display", "SF Pro Text", -apple-system, BlinkMacSystemFont, "Inter",
+      "PingFang SC", "Hiragino Sans GB", "Segoe UI", Roboto, sans-serif;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: "JetBrains Mono", "SF Mono", "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: rgba(120, 113, 100, 0.28);
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(120, 113, 100, 0.48);
+  }
+}
+
+.font-editorial {
+  font-family:
+    "Charter", "Iowan Old Style", "New York", "Songti SC", "Georgia", serif;
+}
+
+@keyframes pulse-ring {
+  0% {
+    box-shadow: 0 0 0 0 rgba(217, 119, 87, 0.45);
+  }
+  70% {
+    box-shadow: 0 0 0 10px rgba(217, 119, 87, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(217, 119, 87, 0);
+  }
+}
+
+.animate-rec-ring {
+  animation: pulse-ring 1.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}

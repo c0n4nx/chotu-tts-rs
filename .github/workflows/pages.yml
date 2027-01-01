@@ -1,4 +1,4 @@
-name: Deploy GitHub Pages
+name: Deploy GitHub Pages (Tensa-Zoo Site & Studio)
 
 on:
   push:
@@ -41,23 +41,21 @@ jobs:
           wasm-bindgen --version
           wasm-opt --version
 
-      - name: Build 64 KB pure-Rust wasm32+simd128 engine
-        run: make build-wasm
+      - name: Build pure-Rust wasm32+simd128 engines (Chotu-TTS + TinyASR)
+        run: make build-all-wasm
 
       - name: Fetch compact .ctts model weights from Hugging Face
         run: make fetch-weights
 
-      - name: Assemble GitHub Pages site
+      - name: Build bilingual Tensa-Zoo GitHub Pages & Pluggable Studio
         run: |
-          rm -rf _site
-          cp -r demo _site
-          rm -f _site/README.md _site/_headers
-          touch _site/.nojekyll
-          ls -lh _site/vendor/ _site/models/
+          make build-studio
+          touch studio/dist/.nojekyll
+          ls -lh studio/dist/ studio/dist/vendor/ studio/dist/models/
 
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: _site
+          path: studio/dist
 
   deploy:
     environment:

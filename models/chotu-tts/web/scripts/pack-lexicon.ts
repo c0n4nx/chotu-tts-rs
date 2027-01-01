@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Pack demo/data/en_lexicon.json into lossless columnar binary format (.clex v1).
+ * Pack studio/public/data/en_lexicon.json into lossless columnar binary format (.clex v1).
  *
  * Binary layout (little-endian):
  *   [0..4]   magic        = "CLEX"
@@ -148,8 +148,8 @@ export function decodeClex(data: Uint8Array): Record<string, string> {
 
 if (import.meta.main) {
   const root = resolve(import.meta.dir, "../../../..");
-  const src = process.argv[2] ? resolve(process.argv[2]) : resolve(root, "demo/data/en_lexicon.json");
-  const dst = process.argv[3] ? resolve(process.argv[3]) : resolve(root, "demo/data/en_lexicon.clex");
+  const src = process.argv[2] ? resolve(process.argv[2]) : resolve(root, "studio/public/data/en_lexicon.json");
+  const dst = process.argv[3] ? resolve(process.argv[3]) : resolve(root, "studio/public/data/en_lexicon.clex");
   const rawJson = readFileSync(src);
   const lex = JSON.parse(dec.decode(rawJson)) as Record<string, string>;
   const blob = encodeClex(lex);

@@ -1,0 +1,23 @@
+[package]
+name = "tensa-zoo-rt"
+description = "Shared zero-dependency, zero-libm pure-Rust wasm32+simd128 runtime foundation for Tensa-Zoo edge models"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+keywords = ["wasm", "simd", "edge-ai", "ml", "tensa"]
+categories.workspace = true
+
+[features]
+default = []
+wasm = ["dep:wasm-bindgen"]
+
+[dependencies]
+wasm-bindgen = { version = "0.2.130", optional = true }
+
+[lints]
+workspace = true

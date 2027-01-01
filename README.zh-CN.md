@@ -1,64 +1,80 @@
-# chotu-tts-rs
+# tensa-zoo
 
-[English](./README.md) · [在线体验 (GitHub Pages)](https://tyrchen.github.io/chotu-tts-rs/) · [在线体验 (HF Space)](https://huggingface.co/spaces/mlpupil/chotu-tts-bilingual) · [模型权重 (HF)](https://huggingface.co/mlpupil/chotu-v03-bilingual-ckpt) · [公开训练集 (HF)](https://huggingface.co/datasets/mlpupil/chotu-v03-bilingual-lance)
+[English](./README.md) · [在线演示与 Studio (GitHub Pages)](https://tyrchen.github.io/tensa-zoo/) · [Tensa 引擎](https://github.com/tyrchen/tensa) · [Chotu-TTS 权重 (HF)](https://huggingface.co/mlpupil/chotu-v03-bilingual-ckpt) · [公开训练集 (HF)](https://huggingface.co/datasets/mlpupil/chotu-v03-bilingual-lance)
 
-**不到 1 MB 的零后端中英双语流式神经 TTS**：由 **`64 KB` 纯 Rust `wasm32 + simd128` 推理引擎**（零 ONNX Runtime、零 `libm`、`#![forbid(unsafe_code)]`）搭配 **`909 KB` 紧凑量化权重**驱动，直接在浏览器本地实现 **10 ms 首包、45× 实时** 的自然语音合成。
-
-严格兼容上游 [`KingNish24/chotu-tts` v0.3](https://github.com/KingNish24/chotu-tts)（`vocab.json` 0 字节差异，10 个外部 `896 B` 音色文件：保留全部 8 个英文原版音色 + 新增 2 个公开中英双语音色 `zf_wenjing` 文静、`zm_zheyuan` 哲远）。
+**端侧与浏览器超轻小模型的纯 Rust 集散地（全栈零 Python）**：底层沉淀共享的 `#![forbid(unsafe_code)]` 纯 Rust / `wasm32 + simd128` 通用运行时（[`crates/tensa-zoo-rt`](./crates/tensa-zoo-rt/)），每个模型垂直维护自己的推理引擎与 [`tensa`](https://github.com/tyrchen/tensa) GPU 训练代码（[`models/`](./models/)），并配套一套统一、可插拔、支持中英文的 **[Tensa-Zoo Studio](./studio/)**——本地运行与 GitHub Pages 静态发布完全同源。
 
 ---
 
-## 为什么做 `chotu-tts-rs`？
+## 已收录端侧模型
 
-即便是 `< 1 MB` 的极小语音模型，通过通用 `onnxruntime-web` 部署到浏览器时仍要下载 **`14.5 MB` 的 WASM 运行时**——比模型本身还大 14 倍。`chotu-tts-rs` 用纯 Rust 重写了完整的 Chotu-TTS v0.3 流式预测器、512 点 FFT 与 DSP ConvNeXt-FiLM 声码器，并内建 `4×4` 寄存器分块 `f32x4` SIMD 微内核与零 `libm` 满精度数学库：
-
-| 指标 | ONNX Runtime Web | `chotu-tts-rs`（纯 Rust WASM SIMD） | 提升 |
-| :--- | :---: | :---: | :---: |
-| **WASM 引擎本体** | `14,501 KB` (`14.2 MB`) | **`63.6 KB`**（gzip 仅 **`~27 KB`**） | **缩小 `228×`** |
-| **引擎 JS 胶水** | `76.7 KB` | **`9.5 KB`** | **缩小 `8×`** |
-| **模型权重（INT8）** | `969.2 KB` (`int8_min.onnx`) | **`909.5 KB`**（`.ctts`）+ 可选 `3.33 MB` FP32 无损档 | 更小且支持无损切换 |
-| **引擎 + 模型首屏总计** | `15.55 MB` | **`0.98 MB`**（**< 1 MB**） | **缩小 `15.8×`** |
-| **浏览器延迟 / 吞吐（Chrome）** | `8–10 ms` / `52× RT` | **`9–11 ms` 首包 / `40–45× RT`**（原生 Rust **`75.6× RT`**） | 远超实时流畅播放 |
-| **FP32 数值对账（vs PyTorch）** | — | **`corr = 0.999996`**（INT8 对数频谱 `corr = 0.993`） | 零精度退化 |
-| **安全性与依赖** | C++ / Emscripten | **`#![forbid(unsafe_code)]`**、**0 运行时 crate**、**0 `libm` 函数** | 极简可审计 |
-
----
-
-## 仓库收录模型
-
-本仓库现作为端侧紧凑语音与机器学习小模型的统一训练与纯 Rust 零依赖推理（`wasm32 + simd128` + 原生）集散地，按 `models/<name>/` 垂直组织（**全仓零 Python 依赖**）：
-
-| 模型 | 任务 | 权重体积 | 纯 Rust WASM 引擎 | 浏览器速度 | 目录 |
+| 模型 | 任务 | 压缩权重体积 | 纯 Rust WASM 引擎 | 浏览器速度 | 目录 |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **`chotu-tts`** | 中英双语流式语音合成（TTS） | **`909 KB`**（`.ctts` INT8） | **`63.6 KB`**（gzip `~27 KB`） | **`40–45× RT`**（`<10 ms` 首包） | [`models/chotu-tts/`](./models/chotu-tts/) |
-| **`tinyasr`** | 中英双语流式语音识别（ASR） | **`25.0 MiB`**（RVQ 3-bit `.tzf.gz`） / **`18.5 MiB`**（Mixed 2/3-bit） | **`167 KB`**（gzip `68.8 KB`） | **`3.3–5.0× RT`** | [`models/tinyasr/`](./models/tinyasr/) |
+| **`tinyasr`** | 中英双语流式语音识别（ASR） | **`25.0 MiB`**（RVQ 3-bit `.tzf.gz`） / **`18.5 MiB`**（Mixed 2/3-bit） | **`167–340 KB`**（`simd128` + `relaxed-simd`） | **`3.3–5.0× RT`**（实时麦克风） | [`models/tinyasr/`](./models/tinyasr/) |
 
 ---
 
-## 目录结构
+## 为什么做 `tensa-zoo`？
+
+即便是 `< 1 MB` 的极小模型，通过通用 `onnxruntime-web` 部署到浏览器时仍要下载 **`14.5 MB`** 的 WASM 运行时。`tensa-zoo` 在共享的 `tensa-zoo-rt` 零依赖底层之上，为每个模型编译专用、极小、可审计的纯 Rust WebAssembly SIMD 推理核，并用纯 Rust `tensa` 在 Metal / CUDA 上完成训练：
+
+| 指标 | ONNX Runtime Web | `tensa-zoo`（`chotu-tts`） | `tensa-zoo`（`tinyasr`） |
+| :--- | :---: | :---: | :---: |
+| **WASM 引擎本体** | `14,501 KB` (`14.2 MB`) | **`63.6 KB`**（**缩小 `228×`**） | **`167–340 KB`**（`simd128` + 硬件 FMA） |
+| **紧凑模型权重** | `969 KB – 67+ MB` | **`909.5 KB`**（`.ctts`） / `3.33 MB` FP32 | **`18.5–25.0 MiB`**（`.tzf.gz` 4D-RVQ） |
+| **浏览器延迟 / 吞吐** | 冷启动重 | **`< 10 ms` 首包 / `40–45× RT`** | **`3.3–5.0× RT`**（边说边出字） |
+| **训练技术栈** | Python / PyTorch | **纯 Rust `tensa 0.21`**（Metal & CUDA） | **纯 Rust `tensa 0.21`**（Metal & CUDA） |
+| **安全性与依赖** | C++ / Emscripten | **`#![forbid(unsafe_code)]`**、**0 运行时 crate** | **`#![forbid(unsafe_code)]`**、**0 运行时 crate** |
+
+---
+
+## 分层架构与目录结构
 
 ```text
-chotu-tts-rs/
-├── Cargo.toml                  # 根 Rust workspace：members = ["models/*/core"]，exclude = ["models/*/train"]
-├── Makefile                    # 统一入口：make check / make check-train / make demo
+tensa-zoo/
+├── Cargo.toml                       # 根 Rust workspace：crates/* + models/*/core（排除 models/*/train）
+├── Makefile                         # 统一入口：make studio / make studio-dev / make check / make check-train
+├── crates/
+│   └── tensa-zoo-rt/                # 共享 #![forbid(unsafe_code)] 纯 Rust & WASM SIMD128 通用运行时
+│       └── src/{math,simd,binary,audio,wasm}.rs
 ├── models/
-│   ├── chotu-tts/              # < 1 MB 双语流式 TTS（完整闭环）
-│   │   ├── core/               # crate: chotu-tts-core（原生 75× RT + 64 KB wasm32+simd128）
-│   │   ├── web/                # npm:   chotu-tts-web（浏览器 SDK + Bun 词典打包工具）
-│   │   └── train/              # crate: chotu-tts-train（独立 tensa GPU workspace）
-│   └── tinyasr/                # 中英双语流式 Zipformer v9a / Zapformer v10 + TDT ASR
-│       ├── core/               # crate: tinyasr-core（原生 + wasm32+simd128）
-│       ├── web/                # npm:   tinyasr-web
-│       ├── train/              # crate: tinyasr-train（独立 tensa GPU 训练器与纯 Rust 裁剪压缩 CLI）
-│       └── recipes/            # JSON 模型架构配置
-└── demo/                       # 静态 Web 演示前端 + 纯 Bun 本地服务（serve.ts）
+│   ├── chotu-tts/                   # < 1 MB 双语流式 TTS
+│   │   ├── core/                    # crate: chotu-tts-core（原生 75× RT + 64 KB wasm32+simd128）
+│   │   ├── web/                     # npm:   chotu-tts-web（浏览器 SDK + Bun CLEX 词典打包工具）
+│   │   └── train/                   # crate: chotu-tts-train（独立 tensa 0.21 GPU 训练工作区）
+│   └── tinyasr/                     # 中英双语流式 Zipformer v9a / Zapformer v10 + TDT ASR
+│       ├── core/                    # crate: tinyasr-core（原生 + wasm32+simd128 / relaxed-simd）
+│       ├── web/                     # npm:   tinyasr-web（浏览器 SDK）
+│       ├── train/                   # crate: tinyasr-train（独立 tensa 0.21 GPU 训练器与 TZF8 裁剪 CLI）
+│       └── recipes/                 # JSON 模型架构配置
+└── studio/                          # 统一中英文首页 + 可插拔 Tensa-Zoo Studio（Vite + React 19 + Tailwind v4）
+    ├── serve.ts                     # 纯 Bun 本地静态服务（与 GitHub Pages 产物完全一致）
+    ├── public/                      # 静态资产（data/、models/、samples/、vendor/、workers/）
+    └── src/
+        ├── pages/                   # LandingPage（双语首页）、StudioShell、CatalogPage、RuntimePage
+        └── plugins/                 # ZooModelPlugin 插件契约 + registry.ts + 各模型工作台
 ```
 
 ---
 
 ## 快速上手
 
-### 1. 浏览器 TypeScript SDK（`chotu-tts-web`）
+### 1. 本地一键启动 Tensa-Zoo Studio（零 Python）
+
+```bash
+rustup target add wasm32-unknown-unknown
+
+# 编译全部纯 Rust WASM 引擎 + 打包 Studio 并在 :8787 启动本地服务
+make studio
+# 中英文首页 → http://127.0.0.1:8787/
+# 交互 Studio → http://127.0.0.1:8787/#/studio
+
+# 开发新插件时使用 Vite 热更新
+make studio-dev
+```
+
+### 2. 在业务项目中集成 TypeScript SDK
 
 ```bash
 npm install chotu-tts-web
@@ -67,36 +83,27 @@ npm install chotu-tts-web
 ```ts
 import { ChotuTTS } from "chotu-tts-web";
 
-const tts = await ChotuTTS.create({ precision: "i8" }); // 包内自带 64 KB WASM + 909 KB 权重
-
-// 边推理边直放（< 10 ms 首包，内置防削波限幅器）
-await tts.speak("我们用 Rust 在浏览器里运行不到 1 MB 的中英双语流式语音合成。", {
-  voice: "zf_wenjing",
-});
-
-// 或逐片消费 24 kHz Float32 PCM 音频流
-for await (const chunk of tts.stream("各位听众晚上好，欢迎收听今天的科技早知道。", { voice: "zm_zheyuan" })) {
-  console.log(chunk.chunkIdx, chunk.pcm.length, chunk.ttfaMs);
-}
+const tts = await ChotuTTS.create({ precision: "i8" });
+await tts.speak("我们用纯 Rust 把语音引擎压进了 64 KB WebAssembly。", { voice: "zf_wenjing" });
 ```
 
-### 2. 本地构建 64 KB WASM 并启动演示页
+### 3. 三步接入新的端侧小模型
+
+1. **推理与训练**：在 `models/<name>/{core,web,train}` 创建推理引擎（依赖 `crates/tensa-zoo-rt` 复用零 `libm` 数学、SIMD128、二进制读取与音频 DSP）和基于 `tensa` 的 GPU 训练器。
+2. **Studio 插件**：在 `studio/src/plugins/<name>/index.tsx` 导出 `ZooModelPlugin` 对象。
+3. **单行注册**：在 [`studio/src/plugins/registry.ts`](./studio/src/plugins/registry.ts) 的 `ZOO_PLUGINS` 追加该插件——双语首页模型卡片、Studio 左侧导航、模型目录与 WASM 运行时探针全部自动生效。
+
+### 4. 全仓库本地校验
 
 ```bash
-rustup target add wasm32-unknown-unknown
-make build-wasm
-make demo
-# 访问 http://127.0.0.1:8787
+make check        # rustfmt + clippy（原生与 wasm32）+ Web SDK + Studio 构建 + 全部单测与 WASM 测试
+make check-train  # 两个纯 Rust tensa GPU 训练器的 clippy 与 release 测试
 ```
-
-### 3. 训练与自定义微调
-
-GPU 训练（Apple Silicon Metal & NVIDIA CUDA）位于各模型独立的 Rust 训练工作区 [`models/chotu-tts/train/`](./models/chotu-tts/train/) 与 [`models/tinyasr/train/`](./models/tinyasr/train/)，底层基于 [`crates.io` 的 `tensa`](https://crates.io/crates/tensa)（`tensa-audio-train`）。详细训练配方与数据集见 [`models/chotu-tts/README.md`](./models/chotu-tts/README.md) 和 [`models/tinyasr/README.md`](./models/tinyasr/README.md)。
 
 ---
 
 ## 致谢与协议
 
-- 模型架构兼容上游 [`KingNish24/chotu-tts`](https://github.com/KingNish24/chotu-tts) v0.3（Apache-2.0），第三方致谢见 [NOTICE](./NOTICE)。
-- 训练框架基于纯 Rust GPU 引擎 [`tyrchen/tensa`](https://github.com/tyrchen/tensa)。
-- 采用 **MIT + NO CLAUDE License（`MITNC-1.0`）**，与 `tyrchen/tensa` 一致，详见 [LICENSE](./LICENSE)。
+- 作为 [`tyrchen/tensa`](https://github.com/tyrchen/tensa) 生态的端侧小模型集散地维护。
+- 上游模型与第三方依赖致谢见 [NOTICE](./NOTICE)。
+- 采用 **MIT + NO CLAUDE License（`MITNC-1.0`）**，详见 [LICENSE](./LICENSE)。

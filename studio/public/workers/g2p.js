@@ -1,5 +1,5 @@
-// Exact browser port of Chotu-TTS v0.3 bilingual_frontend.py (0-byte vocab.json diff).
-import { pinyin } from "./vendor/pinyin-pro.mjs";
+// Exact browser port of Chotu-TTS v0.3 bilingual frontend (0-byte vocab.json diff).
+import { pinyin } from "../vendor/pinyin-pro.mjs";
 
 /** Decodes lossless CLEX v1 columnar binary lexicon into a word -> IPA dictionary. */
 export function decodeLexicon(input) {

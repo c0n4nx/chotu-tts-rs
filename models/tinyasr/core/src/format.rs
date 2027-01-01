@@ -4,6 +4,8 @@
 
 use std::collections::BTreeMap;
 
+use tensa_zoo_rt::BinaryReader;
+
 use crate::math::{Linear, Weight, f16_to_f32, f32_to_f16};
 
 /// Format version parsed from the 4-byte magic header.
@@ -87,61 +89,42 @@ pub struct TzfArchive<'a> {
 }
 
 struct Cursor<'a> {
-    buf: &'a [u8],
-    pos: usize,
+    inner: BinaryReader<'a>,
 }
 
 impl<'a> Cursor<'a> {
     fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
+        Self {
+            inner: BinaryReader::new(buf),
+        }
     }
 
     fn read_slice(&mut self, len: usize) -> Result<&'a [u8], String> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| "tzf: offset overflow".to_string())?;
-        let slice = self
-            .buf
-            .get(self.pos..end)
-            .ok_or_else(|| "tzf: unexpected end of buffer".to_string())?;
-        self.pos = end;
-        Ok(slice)
+        self.inner.take(len).map_err(|e| format!("tzf: {e}"))
     }
 
     fn align4(&mut self) -> Result<(), String> {
-        let pad = (4 - (self.pos & 3)) & 3;
-        if pad != 0 {
-            let _ = self.read_slice(pad)?;
-        }
-        Ok(())
+        self.inner.align4().map_err(|e| format!("tzf: {e}"))
     }
 
     fn u8(&mut self) -> Result<u8, String> {
-        Ok(self.read_slice(1)?[0])
+        self.inner.u8().map_err(|e| format!("tzf: {e}"))
     }
 
     fn u16(&mut self) -> Result<u16, String> {
-        let b = self.read_slice(2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
+        self.inner.u16().map_err(|e| format!("tzf: {e}"))
     }
 
     fn u32(&mut self) -> Result<u32, String> {
-        let b = self.read_slice(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        self.inner.u32().map_err(|e| format!("tzf: {e}"))
     }
 
     fn i32(&mut self) -> Result<i32, String> {
-        let b = self.read_slice(4)?;
-        Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        self.inner.i32().map_err(|e| format!("tzf: {e}"))
     }
 
     fn string(&mut self) -> Result<String, String> {
-        let len = usize::from(self.u16()?);
-        let b = self.read_slice(len)?;
-        std::str::from_utf8(b)
-            .map(ToOwned::to_owned)
-            .map_err(|_| "tzf: invalid utf-8 string".to_string())
+        self.inner.string_u16().map_err(|e| format!("tzf: {e}"))
     }
 }
 
