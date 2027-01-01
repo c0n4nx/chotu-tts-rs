@@ -26,12 +26,12 @@
 
 ## 仓库收录模型
 
-本仓库现作为超轻端侧小模型（`< 1 MB` 至 `< 10 MB`）的统一训练与纯 Rust 零依赖推理（`wasm32 + simd128` + 原生）集散地，按 `models/<name>/` 垂直组织：
+本仓库现作为端侧紧凑语音与机器学习小模型的统一训练与纯 Rust 零依赖推理（`wasm32 + simd128` + 原生）集散地，按 `models/<name>/` 垂直组织（**全仓零 Python 依赖**）：
 
 | 模型 | 任务 | 权重体积 | 纯 Rust WASM 引擎 | 浏览器速度 | 目录 |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **`chotu-tts`** | 中英双语流式语音合成（TTS） | **`909 KB`**（`.ctts` INT8） | **`63.6 KB`**（gzip `~27 KB`） | **`40–45× RT`**（`<10 ms` 首包） | [`models/chotu-tts/`](./models/chotu-tts/) |
-| **`tinyasr`** | 中英双语流式语音识别（ASR） | **`3.6 MiB`**（TZF8 VQ/RVQ） / **`8.4 MiB`**（TZF7 INT4） | **`167 KB`**（gzip `68.8 KB`） | **`3.3–5.0× RT`** | [`models/tinyasr/`](./models/tinyasr/) |
+| **`tinyasr`** | 中英双语流式语音识别（ASR） | **`25.0 MiB`**（RVQ 3-bit `.tzf.gz`） / **`18.5 MiB`**（Mixed 2/3-bit） | **`167 KB`**（gzip `68.8 KB`） | **`3.3–5.0× RT`** | [`models/tinyasr/`](./models/tinyasr/) |
 
 ---
 
@@ -40,7 +40,7 @@
 ```text
 chotu-tts-rs/
 ├── Cargo.toml                  # 根 Rust workspace：members = ["models/*/core"]，exclude = ["models/*/train"]
-├── Makefile                    # 统一入口：make check / make check-chotu / make check-tinyasr
+├── Makefile                    # 统一入口：make check / make check-train / make demo
 ├── models/
 │   ├── chotu-tts/              # < 1 MB 双语流式 TTS（完整闭环）
 │   │   ├── core/               # crate: chotu-tts-core（原生 75× RT + 64 KB wasm32+simd128）

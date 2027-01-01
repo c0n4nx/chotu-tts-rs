@@ -42,7 +42,7 @@ enum DeviceArg {
 #[derive(Debug, Parser)]
 #[command(
     name = "tinyasr-train",
-    about = "Pure-Rust GPU Zapformer v10 & Zipformer v9a + TDT + CTC + EncKD + 4D-VQ QAT ASR trainer powered by tensa 0.20.1"
+    about = "Pure-Rust GPU Zapformer v10 & Zipformer v9a + TDT + CTC + EncKD + 4D-VQ QAT ASR trainer powered by tensa"
 )]
 struct Cli {
     #[command(subcommand)]

@@ -4024,6 +4024,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "memmap2"
+version = "0.9.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6082,9 +6091,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-audio-train"
-version = "0.17.1"
+version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64d00fb1b9410a59a4750ef3a9f5663d2eb414c28ca9ef23c5f28910ac4f0d17"
+checksum = "ae31b61865ae007b6fa8bdf50403d8ec5a99106cbbaf67ea7fe61823bf30e3c7"
 dependencies = [
  "hound",
  "rand 0.9.5",
@@ -6106,11 +6115,12 @@ dependencies = [
 
 [[package]]
 name = "tensa-autograd"
-version = "0.17.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9a61cb95fb1a72343e1b7c3c20c802fd0add548e5fcf6a8fbf8e9b3ac6be886"
+checksum = "6f79d8ca9ed435849467f886378309e07d9d33c18f6594c3ca89e8443a99d6da"
 dependencies = [
  "tensa-core",
+ "tensa-cuda",
  "tensa-ops",
  "tensa-tensor",
  "thiserror 2.0.27",
@@ -6118,10 +6128,11 @@ dependencies = [
 
 [[package]]
 name = "tensa-core"
-version = "0.17.1"
+version = "0.21.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64fab78a7b0ba3548d36a76034d5a57f273c7ee2eda7e08d480c91474c980712"
+checksum = "992652071bd134b0ce8e80c08ebf15560032513842e3916b35758dcd6db20a64"
 dependencies = [
+ "blake3",
  "half",
  "safetensors",
  "serde",
@@ -6132,9 +6143,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-cpu"
-version = "0.17.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f73360cf1234c56d293dc65b7b16bf0478171ccad0f042127126bdb5f33ee46d"
+checksum = "a9dadb8f790b6fedc0efa397da90a41030af81659cd261aa08300f720f432471"
 dependencies = [
  "faer",
  "half",
@@ -6145,9 +6156,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-cuda"
-version = "0.17.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa58d17b4d7ad58cc1f13e4d34c5db4ee73feebf16a694931df63ce1c869b926"
+checksum = "830c4007d2192afb1352a0abc867834bdfb2553e7e52d00d30c3f00e55327215"
 dependencies = [
  "cudarc",
  "tensa-core",
@@ -6156,12 +6167,14 @@ dependencies = [
 
 [[package]]
 name = "tensa-metal"
-version = "0.17.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42a5bb9337617fa0346c048a603c5dee1a301af4316716571009eae95e54d84f"
+checksum = "beb0e3ca14037562f1b8c8e607b4a929bb8a30c6aaee8723c80ea457aaf68fcb"
 dependencies = [
  "blake3",
+ "block2",
  "dispatch2",
+ "memmap2",
  "objc2",
  "objc2-foundation",
  "objc2-metal",
@@ -6171,15 +6184,15 @@ dependencies = [
 
 [[package]]
 name = "tensa-metal-build"
-version = "0.17.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "375d2f522a4a0ac714382c381f2d0d3e7b5b9345c84c225a5eff13bd3e94411f"
+checksum = "6d4b0b618f37e7010cbe5814b3084c22a3ab79c7c6ed75ef7cb4a981663d00a1"
 
 [[package]]
 name = "tensa-nn"
-version = "0.17.1"
+version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4c6909b81a3576ecd44272daa8ed27f6fc9e2312f90c22b4648de4449061b87"
+checksum = "d2b04244421f706a23dd8c99f3b455d2a2c10e394cf78f8350fc351ec56a9b41"
 dependencies = [
  "tensa-autograd",
  "tensa-core",
@@ -6189,9 +6202,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-ops"
-version = "0.17.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bc36c90dafe7888f4f79d871de8c5f8d503be37b5604ce8190c54d413c28419"
+checksum = "d4110c4bb1e8bb94458776fef0c0d5fec02faa2cbff23ff56314349076c2d73e"
 dependencies = [
  "half",
  "rayon",
@@ -6206,9 +6219,9 @@ dependencies = [
 
 [[package]]
 name = "tensa-optim"
-version = "0.17.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b485c5402e168eb0f7f7a6cbe4ac2a77c0508839b41a289510f0b5481703415"
+checksum = "86a96205425f9313e96b7cf238e5f1e0c6e14c81db1ece54dcc16de5ff6a8f49"
 dependencies = [
  "rayon",
  "tensa-autograd",
@@ -6216,15 +6229,16 @@ dependencies = [
  "tensa-cpu",
  "tensa-cuda",
  "tensa-nn",
+ "tensa-ops",
  "tensa-tensor",
  "thiserror 2.0.27",
 ]
 
 [[package]]
 name = "tensa-tensor"
-version = "0.17.1"
+version = "0.20.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28be25780d3c20cdbd11b1b4fff907af8e56dec15ffc9b136ec301b6f6063b93"
+checksum = "a1d360eae738afc01d21ff56bd2a8ee8bad138117d588fadd8e77d3a8e72522c"
 dependencies = [
  "half",
  "rayon",

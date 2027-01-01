@@ -26,12 +26,12 @@ Shipping a `< 1 MB` TTS model in the browser via generic `onnxruntime-web` still
 
 ## Models in This Repository
 
-This repository serves as a unified hub for ultra-compact (`< 1 MB` to `< 10 MB`), `#![forbid(unsafe_code)]`, zero-dependency pure-Rust (`wasm32 + simd128` + native) speech & edge ML models and their `tensa` GPU trainers:
+This repository serves as a unified hub for compact, `#![forbid(unsafe_code)]`, zero-dependency pure-Rust (`wasm32 + simd128` + native) speech & edge ML models and their pure-Rust `tensa` GPU trainers (**zero Python anywhere**):
 
 | Model | Task | Weights Size | WASM Engine (`simd128`) | Speed (Browser) | Directory |
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | **`chotu-tts`** | Bilingual (`zh-Hans + en`) streaming TTS | **`909 KB`** (`.ctts` INT8) | **`63.6 KB`** (`~27 KB` gz) | **`40–45× RT`** (`<10 ms` TTFA) | [`models/chotu-tts/`](./models/chotu-tts/) |
-| **`tinyasr`** | Bilingual (`zh-Hans + en`) streaming ASR | **`3.6 MiB`** (TZF8 VQ/RVQ) / **`8.4 MiB`** (TZF7 INT4) | **`167 KB`** (`68.8 KB` gz) | **`3.3–5.0× RT`** | [`models/tinyasr/`](./models/tinyasr/) |
+| **`tinyasr`** | Bilingual (`zh-Hans + en`) streaming ASR | **`25.0 MiB`** (RVQ 3-bit `.tzf.gz`) / **`18.5 MiB`** (Mixed 2/3-bit) | **`167 KB`** (`68.8 KB` gz) | **`3.3–5.0× RT`** | [`models/tinyasr/`](./models/tinyasr/) |
 
 ---
 
@@ -40,7 +40,7 @@ This repository serves as a unified hub for ultra-compact (`< 1 MB` to `< 10 MB`
 ```text
 chotu-tts-rs/
 ├── Cargo.toml                  # Root Rust workspace: members = ["models/*/core"], exclude = ["models/*/train"]
-├── Makefile                    # Unified build & test entrypoints (make check / check-chotu / check-tinyasr)
+├── Makefile                    # Unified build & test entrypoints (make check / check-train / demo)
 ├── models/
 │   ├── chotu-tts/              # Sub-1 MB bilingual streaming TTS
 │   │   ├── core/               # crate: chotu-tts-core (native + 64 KB wasm32+simd128)

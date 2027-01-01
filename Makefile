@@ -1,4 +1,4 @@
-.PHONY: check check-chotu check-tinyasr test clippy fmt build-wasm build-asr-wasm build-web build-asr-web pack-lexicon fetch-weights demo demo-tinyasr publish-crate
+.PHONY: check check-chotu check-tinyasr check-train test clippy fmt build-wasm build-asr-wasm build-web build-asr-web pack-lexicon fetch-weights demo demo-tinyasr publish-crate
 
 WASM_BINDGEN ?= wasm-bindgen
 WASM_OUT_DIR := models/chotu-tts/web/wasm
@@ -9,6 +9,8 @@ ASR_WASM_TARGET := $(TARGET_DIR)/wasm32-unknown-unknown/release/tinyasr_core.was
 
 fmt:
 	cargo fmt --all -- --check
+	cargo fmt --manifest-path models/chotu-tts/train/Cargo.toml -- --check
+	cargo fmt --manifest-path models/tinyasr/train/Cargo.toml -- --check
 
 clippy:
 	cargo clippy --workspace --all-targets -- -D warnings
@@ -79,6 +81,12 @@ check-tinyasr:
 	cargo clippy --target wasm32-unknown-unknown -p tinyasr-core --features wasm -- -D warnings
 	cargo test -p tinyasr-core
 	cd models/tinyasr/web && bun run typecheck && bun test && bun run build
+
+check-train:
+	cargo clippy --manifest-path models/chotu-tts/train/Cargo.toml --all-targets -- -D warnings
+	cargo test --release --manifest-path models/chotu-tts/train/Cargo.toml
+	cargo clippy --manifest-path models/tinyasr/train/Cargo.toml --all-targets -- -D warnings
+	cargo test --release --manifest-path models/tinyasr/train/Cargo.toml
 
 pack-lexicon:
 	bun models/chotu-tts/web/scripts/pack-lexicon.ts
