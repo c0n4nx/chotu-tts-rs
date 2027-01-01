@@ -1,6 +1,6 @@
 # chotu-tts-web
 
-[Live Demo (GitHub Pages)](https://tyrchen.github.io/chotu-tts-rs/) · [GitHub](https://github.com/tyrchen/chotu-tts-rs) · [HF Space](https://huggingface.co/spaces/mlpupil/chotu-tts-bilingual)
+[Live Studio (GitHub Pages)](https://tyrchen.github.io/tensa-zoo/#/studio/chotu-tts) · [GitHub](https://github.com/tyrchen/tensa-zoo) · [HF Space](https://huggingface.co/spaces/mlpupil/chotu-tts-bilingual)
 
 **Sub-1 MB zero-backend Chinese + English streaming neural TTS for browsers** powered by a bundled **`64 KB` pure-Rust `wasm32 + simd128` engine** (zero ONNX Runtime, `< 10 ms` time-to-first-audio, `40–45×` real-time).
 

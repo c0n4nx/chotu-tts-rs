@@ -1,7 +1,7 @@
 /** Expected input audio sample rate for TinyASR (`16_000` Hz mono PCM). */
 export const ASR_SAMPLE_RATE = 16_000;
 
-const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/chotu-tts-rs";
+const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
 
 /**
  * Minimal valid WebAssembly module containing a `v128.const` instruction used to detect runtime

@@ -8,12 +8,12 @@ export { BilingualG2P, StreamingAudioPlayer, VOICES, SAMPLE_RATE, concatPcm, dec
 export type { G2PResult, ZhPinyinTable } from "./g2p.js";
 export type { VoiceId, VoiceInfo } from "./voices.js";
 
-const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/chotu-tts-rs";
+const DEFAULT_ASSET_BASE = "https://tyrchen.github.io/tensa-zoo";
 
 export interface ChotuTTSOptions {
   /** Model weight precision: `"i8"` (909 KB, default) or `"fp32"` (3.33 MB, bit-exact lossless). */
   precision?: "i8" | "fp32";
-  /** Base URL hosting `models/` and `data/` (default: GitHub Pages CDN `https://tyrchen.github.io/chotu-tts-rs`). */
+  /** Base URL hosting `models/` and `data/` (default: GitHub Pages CDN `https://tyrchen.github.io/tensa-zoo`). */
   assetBaseUrl?: string;
   /** Explicit URL to the `.ctts` weight blob. */
   modelUrl?: string;

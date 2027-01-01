@@ -92,5 +92,5 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             models/chotu-tts/web/wasm/chotu_tts_core_bg.wasm \
             models/chotu-tts/web/wasm/chotu_tts_core.js \
-            --title "chotu-tts-rs ${GITHUB_REF_NAME}" \
+            --title "tensa-zoo ${GITHUB_REF_NAME}" \
             --generate-notes
