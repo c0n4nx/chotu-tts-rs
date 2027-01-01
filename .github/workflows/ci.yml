@@ -6,45 +6,34 @@ on:
   pull_request:
 
 jobs:
-  rust:
-    name: Rust (native + wasm32+simd128)
+  check:
+    name: Rust + WASM SIMD128 + Web SDKs + Studio
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - run: cargo clippy --target wasm32-unknown-unknown -p tensa-zoo-rt --features wasm -- -D warnings
-      - run: cargo clippy --target wasm32-unknown-unknown -p chotu-tts-core --features wasm -- -D warnings
-      - run: cargo clippy --target wasm32-unknown-unknown -p tinyasr-core --features wasm -- -D warnings
-      - run: |
-          RUSTFLAGS="-C target-feature=+simd128 -C panic=abort -C opt-level=s" \
-            cargo build --release --target wasm32-unknown-unknown -p chotu-tts-core -p tinyasr-core --features wasm
 
-  web:
-    name: Web SDKs & Tensa-Zoo Studio (TypeScript + Bun)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+
       - uses: oven-sh/setup-bun@v2
-      - working-directory: models/chotu-tts/web
+
+      - name: Install wasm-bindgen-cli (matching Cargo.lock)
         run: |
-          bun install
-          bun run typecheck
-          bun test
-          bun run build
-      - working-directory: models/tinyasr/web
-        run: |
-          bun install
-          bun run typecheck
-          bun test
-          bun run build
-      - working-directory: studio
-        run: |
-          bun install
-          bun run build
+          WB_VER=$(cargo metadata --format-version 1 --all-features | jq -r '.packages[] | select(.name == "wasm-bindgen") | .version')
+          echo "Using wasm-bindgen-cli v${WB_VER}"
+          if curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WB_VER}/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl.tar.gz" | tar -xz -C /tmp; then
+            sudo mv "/tmp/wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl/wasm-bindgen" /usr/local/bin/wasm-bindgen
+          else
+            cargo install --locked wasm-bindgen-cli --version "${WB_VER}"
+          fi
+          wasm-bindgen --version
+
+      - name: Build all pure-Rust wasm32+simd128 engines
+        run: make build-all-wasm
+
+      - name: Run full workspace verification (fmt, clippy, Web SDKs, Studio, tests)
+        run: make check
